@@ -1,0 +1,28 @@
+[package]
+name = "wenman-sync-v5"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone v5 multi-device sync engine prototype for Wenman (does not touch the main repo)"
+publish = false
+
+[features]
+default = []
+telegram = ["dep:grammers-client", "dep:tokio", "dep:glass_pumpkin"]
+
+[lib]
+name = "wenman_sync_v5"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "2"
+flate2 = "1"
+getrandom = "0.2"
+glass_pumpkin = { version = "=2.0.0-rc0", optional = true }
+grammers-client = { version = "0.10", features = ["proxy"], optional = true }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["time", "rt-multi-thread"], optional = true }
+uuid = { version = "1", features = ["v4"] }

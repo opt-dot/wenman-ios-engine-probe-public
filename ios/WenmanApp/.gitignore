@@ -1,0 +1,16 @@
+# 由 XcodeGen 生成，CI/本地按 project.yml 重建
+WenmanApp.xcodeproj/
+
+# Rust 静态库由 GitHub Actions 复制到这里，不入库
+Vendor/*.a
+
+# 构建产物
+build/
+DerivedData/
+xcodebuild.log
+*.ipa
+*.dSYM/
+*.dSYM.zip
+xcuserdata/
+*.xcuserstate
+.DS_Store

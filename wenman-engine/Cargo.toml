@@ -1,0 +1,27 @@
+[package]
+name = "wenman-engine"
+version = "0.1.0"
+edition = "2021"
+description = "文漫平台无关服务核心（Phase 0B-1/0B-2）"
+publish = false
+
+[lib]
+name = "wenman_engine"
+path = "src/lib.rs"
+
+[dependencies]
+base64 = "0.22"
+flate2 = "1"
+grammers-client = { version = "0.10", features = ["proxy"] }
+grammers-mtsender = { version = "0.10", features = ["proxy"] }
+grammers-session = { version = "0.10", default-features = false, features = ["serde"] }
+# grammers-crypto 0.10 与 glass_pumpkin 2.0.0-rc1 不兼容；沿用主工程钉住的 rc0。
+glass_pumpkin = "=2.0.0-rc0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["time", "sync", "rt", "rt-multi-thread", "macros", "net", "io-util", "fs"] }
+url = "2"
+wenman-core = { path = "../wenman-core" }
+wenman-sync-v5 = { path = "../wenman-sync-v5", features = ["telegram"] }

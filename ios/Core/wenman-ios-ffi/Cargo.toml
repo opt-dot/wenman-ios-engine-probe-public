@@ -1,0 +1,13 @@
+[package]
+name = "wenman-ios-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "文漫 Rust engine 的 iOS C ABI 桥接层"
+publish = false
+
+[lib]
+name = "wenman_ios_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+wenman-engine = { path = "../../../wenman-engine" }
