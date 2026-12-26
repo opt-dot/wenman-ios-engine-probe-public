@@ -2703,6 +2703,8 @@ pub fn set_video_activity_progress(
     if activity.position_updated_at == 0 {
         activity.position_updated_at = at;
     }
+    // 进度回写也算最近一次播放活动（iOS 旧路径只在进度回写时更新 last_played_at）。
+    activity.last_played_at = activity.last_played_at.max(at);
     activity.updated_at = activity.updated_at.max(at);
     upsert_video_activity(conn, &activity)?;
     Ok(Some(activity))

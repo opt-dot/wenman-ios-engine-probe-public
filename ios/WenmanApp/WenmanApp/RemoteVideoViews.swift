@@ -967,10 +967,12 @@ private enum RemoteVideoRanker {
     ) -> [RemoteVideoItem] {
         guard !items.isEmpty else { return [] }
         let nowMs = Date().timeIntervalSince1970 * 1000
-        let scored = items.map { ($0, features($0, nowMs: nowMs)) }
+        let scored: [(RemoteVideoItem, Features)] = items.map {
+            ($0, features($0, nowMs: nowMs))
+        }
         let maxViews = max(scored.map { $0.1.views }.max() ?? 0, 1e-9)
         let maxVelocity = max(scored.map { $0.1.velocity }.max() ?? 0, 1e-9)
-        let sorted = scored.sorted { lhs, rhs in
+        let sorted = scored.sorted(by: { lhs, rhs in
             let leftPinned = lhs.0.pinned ?? false
             let rightPinned = rhs.0.pinned ?? false
             if leftPinned != rightPinned {
@@ -1044,7 +1046,7 @@ private enum RemoteVideoRanker {
                 }
                 return stableGreater(lhs.0, rhs.0)
             }
-        }.map { $0.0 }
+        }).map { $0.0 }
         if includeHidden {
             return sorted
         }

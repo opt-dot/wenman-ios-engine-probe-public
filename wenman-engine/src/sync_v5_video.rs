@@ -1722,9 +1722,9 @@ fn sync_video_activity<T: Transport>(
         }
     }
 
-    // 1) 播种：只有 engine 里还没有该视频的活动实体/墓碑、且本地活动表也没有行时，
-    //    才从旧 v4 字段生成一条。已有远端活动时让远端值进来，不把各设备的旧本机值
-    //    当成独立总量再次相加。
+    // 1) 播种：本地活动表没有该视频的行时，先从旧 v4 字段生成一条（用于升级时
+    //    保留本机的续播/最近播放/旧观看数）。随后与 engine 的共享实体按字段合并：
+    //    观看数/最近播放取大、进度按时间戳 LWW，避免覆盖另一台设备更新的记录。
     for (doc_id, key) in &doc_keys {
         if state.tombstones.contains(doc_id) {
             if vlocal::video_activity_for_key(conn, key)
@@ -1741,10 +1741,6 @@ fn sync_video_activity<T: Transport>(
             .map_err(|error| error.to_string())?
             .is_some()
         {
-            continue;
-        }
-        if state.entities.contains_key(doc_id) {
-            // 远端已有实体：下一步直接合并到本地，不从本机旧字段重新播种。
             continue;
         }
         if let Some(seeded) =
@@ -3382,8 +3378,30 @@ mod tests {
         assert_eq!(created_b, 12345);
         assert_eq!(codec_b.as_deref(), Some("avc1"));
 
+        // 引擎已有新字段时，本机旧值不能把共享的加入时间/编码覆盖回去。
+        {
+            let conn = store::open_db(&db_b).unwrap();
+            conn.execute(
+                "UPDATE sync_video_local SET created_at = 999, codec = 'other' WHERE key = 'doc#9001'",
+                [],
+            )
+            .unwrap();
+        }
+        let _ = bridge_video(&mut b, &db_b).unwrap();
+        let (created_after, codec_after): (i64, Option<String>) = store::open_db(&db_b)
+            .unwrap()
+            .query_row(
+                "SELECT created_at, codec FROM sync_video_local WHERE key = 'doc#9001'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(created_after, 12345, "engine 的加入时间优先");
+        assert_eq!(codec_after.as_deref(), Some("avc1"), "engine 的编码优先");
+
         // B 观看一次、播放到 800ms、置顶：全部更新同一活动实体。
-        let video_b: i64 = conn_b
+        let video_b: i64 = store::open_db(&db_b)
+            .unwrap()
             .query_row(
                 "SELECT id FROM sync_video_local WHERE key = 'doc#9001'",
                 [],
@@ -3420,5 +3438,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir_a);
         let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    #[ignore]
+    fn real_library_video_activity_seeds_from_existing_stats() {
+        let desktop = std::env::var("WENMAN_VIDEO_BRIDGE_TEST_DESKTOP")
+            .expect("WENMAN_VIDEO_BRIDGE_TEST_DESKTOP");
+        let root = std::env::temp_dir().join(format!(
+            "wenman-v5-video-activity-real-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let src = format!("{desktop}{suffix}");
+            if std::path::Path::new(&src).is_file() {
+                std::fs::copy(&src, root.join(format!("wenman.db{suffix}"))).unwrap();
+            }
+        }
+        let db = root.join("wenman.db");
+        let transport = MemoryTransport::new();
+        let mut engine = make_activity_engine(&transport, "source");
+        let report = bridge_video(&mut engine, &db).unwrap();
+        eprintln!("real video activity seed report: {report:?}");
+        assert!(!report.skipped, "真实库视频活动桥不应跳过：{report:?}");
+        assert!(report.activity_seeded > 0, "真实库应有旧观看/进度可播种");
+        let conn = store::open_db(&db).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sync_v5_video_activity", [], |row| row.get(0))
+            .unwrap();
+        assert!(rows > 0);
+        let sample = vlocal::list_video_activity(&conn).unwrap();
+        assert!(
+            sample
+                .iter()
+                .any(|row| row.views_total > 0 || row.position_ms > 0 || row.last_played_at > 0),
+            "活动行应有真实数据：{sample:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }
