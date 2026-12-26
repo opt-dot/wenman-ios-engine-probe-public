@@ -1001,7 +1001,7 @@ private enum RemoteVideoRanker {
                     return lhs.1.jitter > rhs.1.jitter
                 }
                 return stableGreater(lhs.0, rhs.0)
-            case .stale:
+            case .leastWatched:
                 let leftNever = (lhs.0.lastPlayedAt ?? 0) <= 0
                 let rightNever = (rhs.0.lastPlayedAt ?? 0) <= 0
                 if leftNever != rightNever {
