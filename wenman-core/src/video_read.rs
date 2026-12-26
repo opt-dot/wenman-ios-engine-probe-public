@@ -350,6 +350,9 @@ pub fn mirror_local_play(
         "UPDATE sync_video SET updated_at = ?2 WHERE key = ?1",
         rusqlite::params![key, now_ms],
     );
+    // v5.2：同步写共享活动表，`video_progress`/列表读路径优先读它。
+    crate::video_local::set_video_activity_progress(conn, video_id, position_ms, now_ms)
+        .map_err(|error| error.to_string())?;
     Ok(true)
 }
 

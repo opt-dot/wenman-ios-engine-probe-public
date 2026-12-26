@@ -136,6 +136,17 @@ struct V5VideoProgressResult: Decodable {
     let positionMs: Int64?
 }
 
+struct V5VideoPlayStartedResult: Decodable {
+    let saved: Bool?
+    let viewsTotal: Int?
+}
+
+struct V5VideoSetFlagsResult: Decodable {
+    let saved: Bool?
+    let pinned: Bool?
+    let hidden: Bool?
+}
+
 extension Notification.Name {
     /// 本地曲目登记/删除后通知界面重新从 v5.1 业务库刷新音频列表。
     static let v5LocalAudioChanged = Notification.Name("wenman.v5.localAudioChanged")

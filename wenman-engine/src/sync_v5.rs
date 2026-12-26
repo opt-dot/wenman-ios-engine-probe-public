@@ -989,6 +989,24 @@ pub(crate) fn handle_action(action: &str, request: &Value) -> Result<Value, Stri
             let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
             crate::sync_v5_video_local::set_progress(&data_dir, key, position_ms)
         }
+        "v5_video_play_started" => {
+            let key = request
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少 key 参数。".to_string())?;
+            let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
+            crate::sync_v5_video_local::play_started(&data_dir, key)
+        }
+        "v5_video_set_flags" => {
+            let key = request
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "缺少 key 参数。".to_string())?;
+            let pinned = request.get("pinned").and_then(Value::as_bool);
+            let hidden = request.get("hidden").and_then(Value::as_bool);
+            let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
+            crate::sync_v5_video_local::set_flags(&data_dir, key, pinned, hidden)
+        }
         "v5_ai_list" => {
             let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
             crate::sync_v5_read::ai_list(&data_dir)

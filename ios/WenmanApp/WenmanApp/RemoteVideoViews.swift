@@ -38,8 +38,25 @@ struct RemoteVideoItem: Codable, Identifiable, Equatable {
     let tags: [String]?
     /// v5.1 `video_progress` 合并后的续播位置（秒）；旧缓存/旧动作没有该字段时为 nil。
     let resumePositionSecs: Double?
+    /// v5.2：跨设备共享的视频活动字段（旧引擎/旧缓存没有时按 nil 处理）。
+    let createdAt: Int64?
+    let viewsTotal: Int?
+    let lastPlayedAt: Int64?
+    let pinned: Bool?
+    let hidden: Bool?
 
     var id: String { key }
+
+    /// 跨设备稳定 id（用于与 Android 相同的同分打散 / 最终 tie-break）。
+    var stableDocId: UInt64? {
+        if key.hasPrefix("doc:"), let value = UInt64(String(key.dropFirst(4))) {
+            return value
+        }
+        if key.hasPrefix("doc#"), let value = UInt64(String(key.dropFirst(4))) {
+            return value
+        }
+        return nil
+    }
 
     /// 写入「文漫·视频信息」频道时使用的 key。`msg:` 这种没有云端键的分组无法上传封面。
     var coverMetaKey: String? {
@@ -687,6 +704,27 @@ final class RemoteVideoLibraryModel: ObservableObject {
         }
     }
 
+    /// 共享置顶/隐藏偏好：写入 v5 video_activity，下一次 tick 同步到其他端。
+    func setFlags(_ item: RemoteVideoItem, pinned: Bool? = nil, hidden: Bool? = nil) async {
+        var request: [String: Any] = [
+            "action": "v5_video_set_flags",
+            "key": item.key,
+        ]
+        if let pinned {
+            request["pinned"] = pinned
+        }
+        if let hidden {
+            request["hidden"] = hidden
+        }
+        let result = await TelegramEngineClient.call(request, as: V5VideoSetFlagsResult.self)
+        switch result {
+        case .failure(let error):
+            actionError = error.message
+        case .success:
+            await reload()
+        }
+    }
+
     // MARK: 本地离线备份
 
     func isDownloaded(_ item: RemoteVideoItem) -> Bool {
@@ -821,6 +859,196 @@ private enum RemoteVideoSortMode: String, CaseIterable, Identifiable {
         case .newest:
             return "最新上传"
         }
+    }
+}
+
+/// 与 `wenman-core/src/video_rank.rs` 相同的视频墙排序公式。
+/// iOS 只把共享活动/元数据当作输入，不再用本机观看次数或 newestMessageId。
+private enum RemoteVideoRanker {
+    private static let weights: [Double] = [0.28, 0.19, 0.15, 0.17, 0.06, 0.06, 0.05, 0.0]
+    private static let dayMs: Double = 86_400_000
+    private static let playedHalfLifeDays: Double = 14
+    private static let addedHalfLifeDays: Double = 45
+
+    private struct Features {
+        let lastPlayed: Double
+        let views: Double
+        let added: Double
+        let resume: Double
+        let velocity: Double
+        let quality: Double
+        let complete: Double
+        let jitter: Double
+    }
+
+    private static func decay(_ days: Double, _ halfLifeDays: Double) -> Double {
+        pow(0.5, max(0, days) / max(0.1, halfLifeDays))
+    }
+
+    private static func features(_ item: RemoteVideoItem, nowMs: Double) -> Features {
+        let createdAt = Double(item.createdAt ?? 0)
+        let ageDays = max(0, (nowMs - createdAt) / dayMs)
+        let playedAt = Double(item.lastPlayedAt ?? 0)
+        let views = Double(max(0, item.viewsTotal ?? 0))
+        let lastPlayed: Double
+        if playedAt > 0 {
+            lastPlayed = decay(max(0, (nowMs - playedAt) / dayMs), playedHalfLifeDays)
+        } else {
+            lastPlayed = 0
+        }
+        let durationMs = (item.durationSecs ?? 0) * 1000
+        let positionMs = (item.resumePositionSecs ?? 0) * 1000
+        let resume: Double
+        if positionMs > 0 && durationMs > 0 {
+            let ratio = min(1, max(0, positionMs / durationMs))
+            if ratio >= 0.98 {
+                resume = 0.15
+            } else {
+                let centered = 1 - min(1, max(0, abs(ratio - 0.5) * 2))
+                resume = 0.3 + 0.7 * centered
+            }
+        } else {
+            resume = 0
+        }
+        let quality: Double
+        if let width = item.width, let height = item.height, width > 0, height > 0 {
+            quality = min(1, max(0.05, Double(min(width, height)) / 1080))
+        } else if let height = item.height, height > 0 {
+            quality = min(1, max(0.05, Double(height) / 1080))
+        } else if let width = item.width, width > 0 {
+            quality = min(1, max(0.05, Double(width) / 1080))
+        } else {
+            quality = 0.4
+        }
+        var complete = 0.0
+        if item.coverMessageId != nil {
+            complete += 0.5
+        }
+        if durationMs > 0 {
+            complete += 0.3
+        }
+        if !item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            item.title != "视频"
+        {
+            complete += 0.2
+        }
+        var x = item.stableDocId ?? 0
+        x ^= x >> 33
+        x = x &* 0xff51_afd7_ed55_8ccd
+        x ^= x >> 33
+        x = x &* 0xc4ce_b9fe_1a85_ec53
+        x ^= x >> 33
+        let jitter = Double(x % 10_000) / 10_000
+        return Features(
+            lastPlayed: lastPlayed,
+            views: log(views + 1),
+            added: decay(ageDays, addedHalfLifeDays),
+            resume: resume,
+            velocity: log(views / max(1, ageDays) + 1),
+            quality: quality,
+            complete: complete,
+            jitter: jitter
+        )
+    }
+
+    private static func stableGreater(_ lhs: RemoteVideoItem, _ rhs: RemoteVideoItem) -> Bool {
+        let left = lhs.stableDocId ?? 0
+        let right = rhs.stableDocId ?? 0
+        if left != right {
+            return left > right
+        }
+        return lhs.key > rhs.key
+    }
+
+    static func sorted(
+        _ items: [RemoteVideoItem],
+        mode: RemoteVideoSortMode,
+        includeHidden: Bool
+    ) -> [RemoteVideoItem] {
+        guard !items.isEmpty else { return [] }
+        let nowMs = Date().timeIntervalSince1970 * 1000
+        let scored = items.map { ($0, features($0, nowMs: nowMs)) }
+        let maxViews = max(scored.map { $0.1.views }.max() ?? 0, 1e-9)
+        let maxVelocity = max(scored.map { $0.1.velocity }.max() ?? 0, 1e-9)
+        let sorted = scored.sorted { lhs, rhs in
+            let leftPinned = lhs.0.pinned ?? false
+            let rightPinned = rhs.0.pinned ?? false
+            if leftPinned != rightPinned {
+                return leftPinned
+            }
+            switch mode {
+            case .standard:
+                let lv = min(1, max(0, lhs.1.views / maxViews))
+                let rv = min(1, max(0, rhs.1.views / maxViews))
+                let lvelocity = min(1, max(0, lhs.1.velocity / maxVelocity))
+                let rvelocity = min(1, max(0, rhs.1.velocity / maxVelocity))
+                let leftScore =
+                    lhs.1.lastPlayed * weights[0] + lv * weights[1]
+                    + lhs.1.added * weights[2] + lhs.1.resume * weights[3]
+                    + lvelocity * weights[4] + lhs.1.quality * weights[5]
+                    + lhs.1.complete * weights[6]
+                let rightScore =
+                    rhs.1.lastPlayed * weights[0] + rv * weights[1]
+                    + rhs.1.added * weights[2] + rhs.1.resume * weights[3]
+                    + rvelocity * weights[4] + rhs.1.quality * weights[5]
+                    + rhs.1.complete * weights[6]
+                if leftScore != rightScore {
+                    return leftScore > rightScore
+                }
+                if lhs.1.jitter != rhs.1.jitter {
+                    return lhs.1.jitter > rhs.1.jitter
+                }
+                return stableGreater(lhs.0, rhs.0)
+            case .stale:
+                let leftNever = (lhs.0.lastPlayedAt ?? 0) <= 0
+                let rightNever = (rhs.0.lastPlayedAt ?? 0) <= 0
+                if leftNever != rightNever {
+                    return leftNever
+                }
+                if leftNever {
+                    let leftCreated = lhs.0.createdAt ?? 0
+                    let rightCreated = rhs.0.createdAt ?? 0
+                    if leftCreated != rightCreated {
+                        return leftCreated > rightCreated
+                    }
+                } else {
+                    let leftPlayed = lhs.0.lastPlayedAt ?? 0
+                    let rightPlayed = rhs.0.lastPlayedAt ?? 0
+                    if leftPlayed != rightPlayed {
+                        return leftPlayed < rightPlayed
+                    }
+                    let leftCreated = lhs.0.createdAt ?? 0
+                    let rightCreated = rhs.0.createdAt ?? 0
+                    if leftCreated != rightCreated {
+                        return leftCreated > rightCreated
+                    }
+                }
+                return stableGreater(lhs.0, rhs.0)
+            case .mostWatched:
+                let leftViews = lhs.0.viewsTotal ?? 0
+                let rightViews = rhs.0.viewsTotal ?? 0
+                if leftViews != rightViews {
+                    return leftViews > rightViews
+                }
+                let leftPlayed = lhs.0.lastPlayedAt ?? 0
+                let rightPlayed = rhs.0.lastPlayedAt ?? 0
+                if leftPlayed != rightPlayed {
+                    return leftPlayed > rightPlayed
+                }
+                return stableGreater(lhs.0, rhs.0)
+            case .newest:
+                let leftCreated = lhs.0.createdAt ?? 0
+                let rightCreated = rhs.0.createdAt ?? 0
+                if leftCreated != rightCreated {
+                    return leftCreated > rightCreated
+                }
+                return stableGreater(lhs.0, rhs.0)
+            }
+        }.map { $0.0 }
+        if includeHidden {
+            return sorted
+        }
+        return sorted.filter { !($0.hidden ?? false) }
     }
 }
 
@@ -1247,7 +1475,7 @@ struct RemoteVideoLibraryView: View {
     @State private var playback: RemoteVideoPlaybackRequest?
     @State private var detailItem: RemoteVideoItem?
     @State private var sortMode: RemoteVideoSortMode = .standard
-    @State private var watchStats: [String: RemoteVideoWatchStat] = [:]
+    @State private var showHidden = false
 
     private let columns = [
         GridItem(.flexible(), spacing: 10),
@@ -1292,11 +1520,8 @@ struct RemoteVideoLibraryView: View {
                 model?.items ?? []
             }
         }
-        .onAppear {
-            watchStats = RemoteVideoWatchStore.load()
-        }
         .fullScreenCover(item: $playback, onDismiss: {
-            watchStats = RemoteVideoWatchStore.load()
+            Task { await store.reload() }
         }) { request in
             RemoteVideoPlayerScreen(request: request)
         }
@@ -1379,50 +1604,45 @@ struct RemoteVideoLibraryView: View {
                     .accessibilityLabel("排序：\(mode.title)")
                     .accessibilityIdentifier("videoSort-\(mode.rawValue)")
                 }
+                if hiddenCount > 0 {
+                    Button {
+                        showHidden.toggle()
+                    } label: {
+                        Text(showHidden ? "收起已隐藏" : "已隐藏 \(hiddenCount)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(
+                                showHidden ? Color.black : Color.white.opacity(0.82)
+                            )
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(
+                                showHidden ? Color.white : Color.white.opacity(0.06),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule().stroke(
+                                    showHidden ? Color.clear : Color.white.opacity(0.16),
+                                    lineWidth: 1
+                                )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(showHidden ? "收起已隐藏" : "显示已隐藏")
+                    .accessibilityIdentifier("videoShowHidden")
+                }
             }
             .padding(.horizontal, 18)
             .padding(.bottom, 10)
         }
     }
 
-    /// 当前排序后的列表。默认保留引擎顺序；其余排序优先使用本机观看记录。
+    /// 与安卓/桌面相同的排序公式；隐藏视频默认过滤，可在排序栏展开。
     private var orderedItems: [RemoteVideoItem] {
-        let base = store.items
-        switch sortMode {
-        case .standard:
-            return base
-        case .newest:
-            return base.sorted { lhs, rhs in
-                if lhs.newestMessageId != rhs.newestMessageId {
-                    return lhs.newestMessageId > rhs.newestMessageId
-                }
-                return lhs.key < rhs.key
-            }
-        case .mostWatched:
-            return base.sorted { lhs, rhs in
-                let leftCount = watchStats[lhs.key]?.watchCount ?? 0
-                let rightCount = watchStats[rhs.key]?.watchCount ?? 0
-                if leftCount != rightCount {
-                    return leftCount > rightCount
-                }
-                if lhs.newestMessageId != rhs.newestMessageId {
-                    return lhs.newestMessageId > rhs.newestMessageId
-                }
-                return lhs.key < rhs.key
-            }
-        case .leastWatched:
-            return base.sorted { lhs, rhs in
-                let leftTime = watchStats[lhs.key]?.lastWatchedAt ?? 0
-                let rightTime = watchStats[rhs.key]?.lastWatchedAt ?? 0
-                if leftTime != rightTime {
-                    return leftTime < rightTime
-                }
-                if lhs.newestMessageId != rhs.newestMessageId {
-                    return lhs.newestMessageId > rhs.newestMessageId
-                }
-                return lhs.key < rhs.key
-            }
-        }
+        RemoteVideoRanker.sorted(store.items, mode: sortMode, includeHidden: showHidden)
+    }
+
+    private var hiddenCount: Int {
+        store.items.filter { $0.hidden ?? false }.count
     }
 
     @ViewBuilder
@@ -1457,6 +1677,34 @@ struct RemoteVideoLibraryView: View {
                             isDownloaded: store.isDownloaded(item),
                             onTap: { showDetail(item) }
                         )
+                        .contextMenu {
+                            Button {
+                                Task {
+                                    await store.setFlags(
+                                        item,
+                                        pinned: !(item.pinned ?? false)
+                                    )
+                                }
+                            } label: {
+                                Label(
+                                    (item.pinned ?? false) ? "取消置顶" : "置顶",
+                                    systemImage: "pin"
+                                )
+                            }
+                            Button {
+                                Task {
+                                    await store.setFlags(
+                                        item,
+                                        hidden: !(item.hidden ?? false)
+                                    )
+                                }
+                            } label: {
+                                Label(
+                                    (item.hidden ?? false) ? "取消隐藏" : "隐藏",
+                                    systemImage: "eye.slash"
+                                )
+                            }
+                        }
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1551,7 +1799,7 @@ struct RemoteVideoLibraryView: View {
     private func detailOverlay(for item: RemoteVideoItem) -> some View {
         RemoteVideoDetailOverlay(
             item: item,
-            watchCount: watchStats[item.key]?.watchCount ?? 0,
+            watchCount: item.viewsTotal ?? 0,
             isBusy: store.busyKey == item.key,
             isDownloaded: store.isDownloaded(item),
             isAnyBusy: store.busyKey != nil,
@@ -2738,7 +2986,13 @@ final class RemoteVideoPlayerController: ObservableObject {
         isReady = true
         wantsToPlay = true
         didBeginPlayback = true
-        RemoteVideoWatchStore.recordOpen(for: currentKey)
+        // v5.2：起播记一次全设备累计观看数 + 最近播放；由引擎桥接进 video_activity。
+        Task { [key = currentKey] in
+            _ = await TelegramEngineClient.call(
+                ["action": "v5_video_play_started", "key": key],
+                as: V5VideoPlayStartedResult.self
+            )
+        }
 
         let saved = resumeSeconds
         let canResume = saved > 3 && (duration <= 0 || saved < duration - 2)

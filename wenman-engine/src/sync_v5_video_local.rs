@@ -13,6 +13,84 @@ use serde_json::{json, Value};
 use std::path::Path;
 use wenman_core::store;
 
+fn normalize_video_key(key: &str) -> Result<String, String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return Err("缺少 key 参数。".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("doc:") {
+        Ok(format!("doc#{rest}"))
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
+fn local_video_id(
+    conn: &rusqlite::Connection,
+    key: &str,
+) -> Result<Option<i64>, String> {
+    conn.query_row(
+        "SELECT id FROM sync_video_local WHERE key = ?1",
+        [key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|error| format!("查询视频失败：{error}"))
+}
+
+/// 起播：共享观看数 +1、最近播放更新为当前时间。返回全设备累计观看数。
+pub(crate) fn play_started(data_dir: &Path, key: &str) -> Result<Value, String> {
+    let conn = store::open_db(&data_dir.join("wenman.db"))
+        .map_err(|error| format!("打开业务库失败：{error}"))?;
+    let db_key = normalize_video_key(key)?;
+    let Some(video_id) = local_video_id(&conn, &db_key)? else {
+        return Ok(json!({
+            "saved": false,
+            "reason": "视频不在本地业务库中",
+        }));
+    };
+    let now = store::now_ms();
+    let activity = wenman_core::video_local::bump_video_activity_view(&conn, video_id, now)
+        .map_err(|error| format!("写入共享观看数失败：{error}"))?
+        .ok_or_else(|| "视频缺少本地活动记录".to_string())?;
+    // 保留旧本机投影（旧播放器/旧导出使用）；新排序和 v5 同步读共享活动表。
+    let _ = wenman_core::store::touch_video_played(&conn, video_id, now);
+    Ok(json!({
+        "saved": true,
+        "key": db_key,
+        "views_total": activity.views_total,
+        "last_played_at": activity.last_played_at,
+    }))
+}
+
+/// 置顶/隐藏（共享偏好）：写入视频活动表，由桥接提交到 v5。
+pub(crate) fn set_flags(
+    data_dir: &Path,
+    key: &str,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+) -> Result<Value, String> {
+    let conn = store::open_db(&data_dir.join("wenman.db"))
+        .map_err(|error| format!("打开业务库失败：{error}"))?;
+    let db_key = normalize_video_key(key)?;
+    let Some(video_id) = local_video_id(&conn, &db_key)? else {
+        return Ok(json!({
+            "saved": false,
+            "reason": "视频不在本地业务库中",
+        }));
+    };
+    wenman_core::video_local::set_flags(&conn, &[video_id], pinned, hidden)
+        .map_err(|error| format!("写入共享视频偏好失败：{error}"))?;
+    let row = wenman_core::video_local::video_activity_for_key(&conn, &db_key)
+        .map_err(|error| format!("读取共享视频偏好失败：{error}"))?;
+    Ok(json!({
+        "saved": true,
+        "key": db_key,
+        "pinned": row.as_ref().map(|row| row.pinned).unwrap_or(false),
+        "hidden": row.as_ref().map(|row| row.hidden).unwrap_or(false),
+    }))
+}
+
 pub(crate) fn set_progress(
     data_dir: &Path,
     key: &str,
@@ -20,24 +98,8 @@ pub(crate) fn set_progress(
 ) -> Result<Value, String> {
     let conn = store::open_db(&data_dir.join("wenman.db"))
         .map_err(|error| format!("打开业务库失败：{error}"))?;
-    let trimmed = key.trim();
-    if trimmed.is_empty() {
-        return Err("缺少 key 参数。".to_string());
-    }
-    let db_key = if let Some(rest) = trimmed.strip_prefix("doc:") {
-        format!("doc#{rest}")
-    } else {
-        trimmed.to_string()
-    };
-    let row: Option<(i64,)> = conn
-        .query_row(
-            "SELECT id FROM sync_video_local WHERE key = ?1",
-            [&db_key],
-            |row| Ok((row.get(0)?,)),
-        )
-        .optional()
-        .map_err(|error| format!("查询视频失败：{error}"))?;
-    let Some((video_id,)) = row else {
+    let db_key = normalize_video_key(key)?;
+    let Some(video_id) = local_video_id(&conn, &db_key)? else {
         return Ok(json!({
             "saved": false,
             "reason": "视频不在本地业务库中",

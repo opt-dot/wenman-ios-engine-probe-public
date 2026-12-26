@@ -232,6 +232,12 @@ impl DomainAdapter for VideoDomainAdapter {
         "video"
     }
 
+    /// v5.2：视频元数据新增 `created_at` / `codec`（静态字段）。
+    /// schema 2 需要所有活跃设备升级后才能在 manifest 中发布。
+    fn schema_version(&self) -> u32 {
+        2
+    }
+
     fn ensure_schema(&self, conn: &Connection) -> Result<()> {
         ensure_store_schema(conn)
     }
@@ -486,6 +492,255 @@ impl DomainAdapter for VideoProgressDomainAdapter {
 
     fn import(&self, tx: &Transaction<'_>, state: &Value) -> Result<()> {
         import_state(tx, VIDEO_PROGRESS_DOMAIN, state)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v5.2 `video_activity` 域（每视频一条共享活动记录）
+// ---------------------------------------------------------------------------
+
+/// 每视频一条的视频活动域。
+///
+/// - key：`activity:<doc_id>`，同一视频只有一条，所有设备共同更新；
+/// - fields：`views_total`, `last_played_at`, `position_ms`,
+///   `position_updated_at`, `pinned`, `hidden`, `updated_at`；
+/// - 不携带 resources；视频元数据仍在 `video` 域，删除时由桥接清理/忽略本域；
+/// - 与 `video_progress` 不同：**不按设备拆 key**，也不再受 RootPolicy/门控限制。
+///
+/// 单用户单设备播放场景下，这是 `video` 之外第二条视频数据记录；客户端只需要
+/// 维护一条共享活动，同步时按字段合并，避免后写覆盖。
+pub const VIDEO_ACTIVITY_DOMAIN: &str = "video_activity";
+/// `video_activity` 域 schema 版本。
+pub const VIDEO_ACTIVITY_SCHEMA_VERSION: u32 = 1;
+
+pub fn video_activity_key(doc_id: i64) -> String {
+    format!("activity:{doc_id}")
+}
+
+pub fn parse_video_activity_key(key: &str) -> Result<i64> {
+    let doc = key
+        .strip_prefix("activity:")
+        .ok_or_else(|| SyncError::protocol(format!("invalid video_activity key: {key}")))?;
+    if doc.is_empty() || !doc.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(SyncError::protocol(format!(
+            "video_activity key has invalid doc_id: {key}"
+        )));
+    }
+    let doc_id: i64 = doc
+        .parse()
+        .map_err(|_| SyncError::protocol(format!("video_activity doc_id out of range: {key}")))?;
+    if doc_id < 0 || doc_id.to_string() != doc {
+        return Err(SyncError::protocol(format!(
+            "video_activity doc_id is not canonical: {key}"
+        )));
+    }
+    Ok(doc_id)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct VideoActivityFields {
+    views_total: Option<i64>,
+    last_played_at: Option<i64>,
+    position_ms: Option<i64>,
+    position_updated_at: Option<i64>,
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    updated_at: Option<i64>,
+}
+
+fn validate_video_activity_fields(
+    fields: &Value,
+    key: &str,
+    doc_id: i64,
+) -> Result<VideoActivityFields> {
+    let object = fields
+        .as_object()
+        .ok_or_else(|| SyncError::protocol("video_activity fields must be an object"))?;
+    if let Some(kind) = object.get("kind") {
+        if kind.as_str() != Some("video_activity") {
+            return Err(SyncError::protocol(
+                "video_activity fields.kind must be \"video_activity\"",
+            ));
+        }
+    }
+    let field_doc = object
+        .get("doc_id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| SyncError::protocol("video_activity fields.doc_id must be an integer"))?;
+    if field_doc != doc_id {
+        return Err(SyncError::protocol(format!(
+            "video_activity fields.doc_id {field_doc} does not match key {key}"
+        )));
+    }
+    let number = |name: &str| -> Result<Option<i64>> {
+        let Some(value) = object.get(name) else {
+            return Ok(None);
+        };
+        let number = value.as_i64().ok_or_else(|| {
+            SyncError::protocol(format!("video_activity fields.{name} must be an integer"))
+        })?;
+        if number < 0 {
+            return Err(SyncError::protocol(format!(
+                "video_activity fields.{name} must be >= 0"
+            )));
+        }
+        Ok(Some(number))
+    };
+    let flag = |name: &str| -> Result<Option<bool>> {
+        let Some(value) = object.get(name) else {
+            return Ok(None);
+        };
+        value.as_bool().map(Some).ok_or_else(|| {
+            SyncError::protocol(format!("video_activity fields.{name} must be a boolean"))
+        })
+    };
+    Ok(VideoActivityFields {
+        views_total: number("views_total")?,
+        last_played_at: number("last_played_at")?,
+        position_ms: number("position_ms")?,
+        position_updated_at: number("position_updated_at")?,
+        pinned: flag("pinned")?,
+        hidden: flag("hidden")?,
+        updated_at: number("updated_at")?,
+    })
+}
+
+fn existing_video_activity(fields: Option<&Value>) -> VideoActivityFields {
+    let Some(object) = fields.and_then(Value::as_object) else {
+        return VideoActivityFields::default();
+    };
+    let number = |name: &str| object.get(name).and_then(Value::as_i64).filter(|value| *value >= 0);
+    VideoActivityFields {
+        views_total: number("views_total"),
+        last_played_at: number("last_played_at"),
+        position_ms: number("position_ms"),
+        position_updated_at: number("position_updated_at"),
+        pinned: object.get("pinned").and_then(Value::as_bool),
+        hidden: object.get("hidden").and_then(Value::as_bool),
+        updated_at: number("updated_at"),
+    }
+}
+
+/// 合并同一视频的活动记录：
+/// - `views_total` / `last_played_at` 单调取大；
+/// - 进度按 `position_updated_at` LWW（时间相同取较大的 position）；
+/// - `pinned` / `hidden` 按 `updated_at` LWW（没有活动的一方为默认值）；
+/// - 其余字段缺省时保留旧值。
+fn merge_video_activity(
+    existing: &VideoActivityFields,
+    incoming: &VideoActivityFields,
+) -> VideoActivityFields {
+    let mut out = existing.clone();
+    if let Some(value) = incoming.views_total {
+        out.views_total = Some(out.views_total.unwrap_or(0).max(value));
+    }
+    if let Some(value) = incoming.last_played_at {
+        out.last_played_at = Some(out.last_played_at.unwrap_or(0).max(value));
+    }
+    if let (Some(position), Some(updated)) = (incoming.position_ms, incoming.position_updated_at) {
+        let old_updated = existing.position_updated_at.unwrap_or(0);
+        let old_position = existing.position_ms.unwrap_or(0);
+        if updated > old_updated || (updated == old_updated && position > old_position) {
+            out.position_ms = Some(position);
+            out.position_updated_at = Some(updated);
+        }
+    } else if let Some(position) = incoming.position_ms {
+        // 兼容旧/手工实体：没有进度时间戳时只在旧位置更低时接受，避免倒退。
+        if existing.position_updated_at.is_none() {
+            out.position_ms = Some(position);
+        }
+    }
+    let incoming_updated = incoming.updated_at.unwrap_or(0);
+    let existing_updated = existing.updated_at.unwrap_or(0);
+    if incoming_updated >= existing_updated {
+        if let Some(value) = incoming.pinned {
+            out.pinned = Some(value);
+        }
+        if let Some(value) = incoming.hidden {
+            out.hidden = Some(value);
+        }
+    }
+    out.updated_at = Some(existing_updated.max(incoming_updated));
+    out
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoActivityDomainAdapter;
+
+impl DomainAdapter for VideoActivityDomainAdapter {
+    fn domain(&self) -> &'static str {
+        VIDEO_ACTIVITY_DOMAIN
+    }
+
+    fn schema_version(&self) -> u32 {
+        VIDEO_ACTIVITY_SCHEMA_VERSION
+    }
+
+    fn ensure_schema(&self, conn: &Connection) -> Result<()> {
+        ensure_store_schema(conn)
+    }
+
+    fn validate(&self, task: &TaskOp) -> Result<()> {
+        if task.op.trim().is_empty() {
+            return Err(SyncError::protocol("video_activity task op is empty"));
+        }
+        let doc_id = parse_video_activity_key(&task.key)?;
+        if !task.resources.is_empty() {
+            return Err(SyncError::protocol(
+                "video_activity task must not carry resources",
+            ));
+        }
+        if is_delete_op(&task.op) {
+            return Ok(());
+        }
+        validate_video_activity_fields(&task.fields, &task.key, doc_id)?;
+        Ok(())
+    }
+
+    fn apply(&self, tx: &Transaction<'_>, task: &TaskOp) -> Result<()> {
+        if is_delete_op(&task.op) {
+            delete_entity(tx, VIDEO_ACTIVITY_DOMAIN, &task.key)?;
+            return Ok(());
+        }
+        let doc_id = parse_video_activity_key(&task.key)?;
+        let incoming = validate_video_activity_fields(&task.fields, &task.key, doc_id)?;
+        let existing_value = load_entity_fields(tx, VIDEO_ACTIVITY_DOMAIN, &task.key)?;
+        let existing = existing_video_activity(existing_value.as_ref());
+        let merged = merge_video_activity(&existing, &incoming);
+        let fields = Value::Object(
+            [
+                ("kind".to_string(), Value::String("video_activity".to_string())),
+                ("doc_id".to_string(), Value::from(doc_id)),
+                ("views_total".to_string(), Value::from(merged.views_total.unwrap_or(0))),
+                ("last_played_at".to_string(), Value::from(merged.last_played_at.unwrap_or(0))),
+                ("position_ms".to_string(), Value::from(merged.position_ms.unwrap_or(0))),
+                (
+                    "position_updated_at".to_string(),
+                    Value::from(merged.position_updated_at.unwrap_or(0)),
+                ),
+                ("pinned".to_string(), Value::Bool(merged.pinned.unwrap_or(false))),
+                ("hidden".to_string(), Value::Bool(merged.hidden.unwrap_or(false))),
+                ("updated_at".to_string(), Value::from(merged.updated_at.unwrap_or(0))),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        put_entity(
+            tx,
+            VIDEO_ACTIVITY_DOMAIN,
+            "video_activity",
+            &task.key,
+            &fields,
+            &[],
+        )
+    }
+
+    fn export(&self, conn: &Connection) -> Result<Value> {
+        export_state(conn, VIDEO_ACTIVITY_DOMAIN)
+    }
+
+    fn import(&self, tx: &Transaction<'_>, state: &Value) -> Result<()> {
+        import_state(tx, VIDEO_ACTIVITY_DOMAIN, state)
     }
 }
 
@@ -839,6 +1094,7 @@ impl DomainAdapter for AiDomainAdapter {
 /// 因此旧 v5 设备不会在 manifest 里遇到未知域；初始 manifest 也不含该域。
 pub fn register_default_domains<T: Transport>(engine: &mut SyncEngine<T>) -> Result<()> {
     engine.register_domain(Box::new(VideoDomainAdapter))?;
+    engine.register_domain(Box::new(VideoActivityDomainAdapter))?;
     engine.register_domain(Box::new(LibraryDomainAdapter))?;
     engine.register_domain(Box::new(AudioDomainAdapter))?;
     engine.register_domain(Box::new(AiDomainAdapter))?;

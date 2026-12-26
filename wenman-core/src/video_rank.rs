@@ -158,9 +158,8 @@ fn features(row: &VideoItemRow, now_ms: i64) -> Features {
         complete: {
             let mut value = 0.0;
             if row
-                .cover_path
-                .as_deref()
-                .map(|path| !path.trim().is_empty())
+                .cover_msg
+                .map(|value| value > 0)
                 .unwrap_or(false)
             {
                 value += 0.5;
@@ -175,7 +174,7 @@ fn features(row: &VideoItemRow, now_ms: i64) -> Features {
         },
         // F8：稳定哈希，只为打散同分，不做归一化（绝对值 0~1）。
         jitter: {
-            let mut x = row.id as u64;
+            let mut x = row.doc_id.unwrap_or(row.id).max(0) as u64;
             x ^= x >> 33;
             x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
             x ^= x >> 33;
@@ -273,7 +272,13 @@ pub fn sort_videos(rows: &mut [VideoItemRow], mode: SortMode) {
                 SortMode::Newest => right.3.created_at.cmp(&left.3.created_at),
             })
             // 稳定兜底：id 大的（后入库的）靠前，保证每次刷新顺序一致。
-            .then(right.3.id.cmp(&left.3.id))
+            .then(
+                right
+                    .3
+                    .doc_id
+                    .unwrap_or(right.3.id)
+                    .cmp(&left.3.doc_id.unwrap_or(left.3.id)),
+            )
     });
 
     for (index, (_, _, _, row)) in keyed.into_iter().enumerate() {
@@ -305,6 +310,8 @@ mod tests {
             pinned: false,
             hidden: false,
             last_played_at: played_at,
+            doc_id: Some(id),
+            cover_msg: None,
         }
     }
 

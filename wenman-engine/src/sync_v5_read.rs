@@ -755,6 +755,50 @@ pub(crate) fn audio_lyrics(
 
 pub(crate) fn video_list(data_dir: &Path) -> Result<Value, String> {
     let conn = open_db(data_dir)?;
+    // v5.2 共享视频活动（每视频一条）：观看数、最近播放、共享续播、置顶/隐藏。
+    #[derive(Clone, Copy)]
+    struct VideoActivityView {
+        views_total: i64,
+        last_played_at: i64,
+        position_ms: i64,
+        pinned: bool,
+        hidden: bool,
+    }
+    let mut activity_by_doc: HashMap<i64, VideoActivityView> = HashMap::new();
+    if let Ok(mut statement) = conn.prepare(
+        "SELECT key, views_total, last_played_at, position_ms, pinned, hidden
+           FROM sync_v5_video_activity",
+    ) {
+        if let Ok(rows) = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)? != 0,
+                row.get::<_, i64>(5)? != 0,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (key, views_total, last_played_at, position_ms, pinned, hidden) = row;
+                if let Some(doc_id) = key
+                    .strip_prefix("doc#")
+                    .and_then(|value| value.parse::<i64>().ok())
+                {
+                    activity_by_doc.insert(
+                        doc_id,
+                        VideoActivityView {
+                            views_total,
+                            last_played_at,
+                            position_ms,
+                            pinned,
+                            hidden,
+                        },
+                    );
+                }
+            }
+        }
+    }
     // 续播位置：优先 v5.1 `video_progress` 域的本地表（已按 LWW 合并），
     // 该域未启用/尚未合并时回退本机 `sync_video_play` 寄存器行。
     let mut progress_ms: HashMap<i64, i64> = HashMap::new();
@@ -819,7 +863,13 @@ pub(crate) fn video_list(data_dir: &Path) -> Result<Value, String> {
     let mut statement = conn
         .prepare(
             "SELECT s.key, s.title, s.duration_ms, s.width, s.height, s.cover_msg,
-                    s.sha, l.size_bytes, l.cover_path, l.status, s.doc_id
+                    s.sha, l.size_bytes, l.cover_path, l.status, s.doc_id,
+                    COALESCE(l.created_at, 0), l.codec,
+                    COALESCE(s.views_base, 0)
+                      + COALESCE((SELECT SUM(w.n) FROM sync_video_views w WHERE w.key = s.key), 0),
+                    COALESCE(l.last_played_at, 0),
+                    COALESCE(l.pinned, 0),
+                    COALESCE(l.hidden, 0)
                FROM sync_video s
                LEFT JOIN sync_video_local l ON l.key = s.key
               WHERE s.deleted = 0
@@ -840,11 +890,18 @@ pub(crate) fn video_list(data_dir: &Path) -> Result<Value, String> {
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, Option<i64>>(10)?,
+                row.get::<_, i64>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, i64>(14)?,
+                row.get::<_, i64>(15)?,
+                row.get::<_, i64>(16)?,
             ))
         })
         .map_err(|error| format!("查询视频失败：{error}"))?;
     for row in rows {
-        let (key, title, duration_ms, width, height, cover_msg, _sha, size_bytes, cover_path, status, doc_column) =
+        let (key, title, duration_ms, width, height, cover_msg, _sha, size_bytes, cover_path, status, doc_column,
+             created_at, codec, legacy_views_total, legacy_last_played_at, legacy_pinned, legacy_hidden) =
             row.map_err(|error| format!("读取视频行失败：{error}"))?;
         if status.as_deref() == Some("deleted") {
             continue;
@@ -918,9 +975,28 @@ pub(crate) fn video_list(data_dir: &Path) -> Result<Value, String> {
             .strip_prefix("doc#")
             .and_then(|value| value.parse::<i64>().ok())
             .or(doc_column);
-        let resume_position_ms = doc_id
-            .and_then(|id| progress_ms.get(&id).copied())
-            .filter(|value| *value > 0);
+        let activity = doc_id.and_then(|id| activity_by_doc.get(&id).copied());
+        let resume_position_ms = if let Some(activity) = activity {
+            Some(activity.position_ms).filter(|value| *value > 0)
+        } else {
+            doc_id
+                .and_then(|id| progress_ms.get(&id).copied())
+                .filter(|value| *value > 0)
+        };
+        let views_total = activity
+            .map(|activity| activity.views_total)
+            .unwrap_or(legacy_views_total);
+        let last_played_at = activity
+            .map(|activity| activity.last_played_at)
+            .unwrap_or(legacy_last_played_at);
+        let pinned = activity.map(|activity| activity.pinned).unwrap_or(legacy_pinned != 0);
+        let hidden = activity.map(|activity| activity.hidden).unwrap_or(legacy_hidden != 0);
+        let author = codec
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| Value::String(value.to_string()))
+            .unwrap_or(Value::Null);
         items.push(json!({
             "key": display_key,
             "title": title.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| "视频".to_string()),
@@ -935,8 +1011,13 @@ pub(crate) fn video_list(data_dir: &Path) -> Result<Value, String> {
             "cover_message_id": cover_msg.filter(|value| *value > 0),
             "cover_path": cover_path,
             "resume_position_secs": resume_position_ms.map(|ms| ms as f64 / 1000.0),
-            "author": Value::Null,
+            "author": author,
             "tags": Value::Null,
+            "created_at": created_at,
+            "views_total": views_total,
+            "last_played_at": last_played_at,
+            "pinned": pinned,
+            "hidden": hidden,
         }));
     }
     Ok(json!(items))

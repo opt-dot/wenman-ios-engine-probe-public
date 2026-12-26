@@ -45,8 +45,10 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use wenman_core::store;
+use wenman_core::video_local::{self as vlocal, VideoActivityRow};
 use wenman_sync_v5::domains::{
-    parse_video_progress_key, video_progress_key, VIDEO_PROGRESS_DOMAIN,
+    parse_video_activity_key, parse_video_progress_key, video_activity_key, video_progress_key,
+    VIDEO_ACTIVITY_DOMAIN, VIDEO_PROGRESS_DOMAIN,
 };
 use wenman_sync_v5::model::{
     validate_video_backup_parts, validate_video_parts, ResourceRef, TaskDraft,
@@ -82,7 +84,7 @@ const PROGRESS_TABLES: [&str; 3] = ["sync_video", "sync_video_local", "sync_vide
 /// 注意：`views_base` / `play_base_ms`（播放进度）**不在**这里，v5.1 也不再把它们
 /// 放进同步 fields；未知扩展字段也不参与，这样引擎里历史遗留的 `total_size` 等
 /// 字段不会让两侧永远对不上。
-const VIDEO_HASH_FIELDS: [&str; 9] = [
+const VIDEO_HASH_FIELDS: [&str; 11] = [
     "doc_id",
     "title",
     "duration_ms",
@@ -92,6 +94,8 @@ const VIDEO_HASH_FIELDS: [&str; 9] = [
     "cover_sha",
     "state_msg",
     "sha",
+    "created_at",
+    "codec",
 ];
 
 #[derive(Clone, Debug)]
@@ -129,6 +133,16 @@ pub struct VideoBridgeReport {
     pub progress_rows: usize,
     /// 本轮把胜出进度镜像进 `sync_video_play` 的条数（UI 续播位置变化）。
     pub progress_mirrored: usize,
+    /// v5.2：本轮结束后的本地视频活动行数。
+    pub activity_rows: usize,
+    /// 本轮提交到 engine 的 `video_activity` 本地变更条数。
+    pub local_activity_upserts: usize,
+    /// 本轮从 engine 合并回本地的活动实体条数。
+    pub remote_activity_upserts: usize,
+    /// 本轮因远端活动墓碑删除的本地活动行数。
+    pub remote_activity_deletes: usize,
+    /// 本轮播种（旧 v4 字段 → 共享活动表）的行数。
+    pub activity_seeded: usize,
     /// 本轮是否有实体/整轮被跳过或失败（基线保持不变或只保留旧值）。
     pub skipped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -183,6 +197,24 @@ fn canonical_video_fields(fields: &Value) -> Value {
     for name in VIDEO_HASH_FIELDS {
         let value = match name {
             "title" | "cover_sha" | "sha" => norm_str(fields.get(name)),
+            "created_at" => {
+                let value = fields
+                    .get("created_at")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if value > 0 {
+                    Value::from(value)
+                } else {
+                    Value::Null
+                }
+            }
+            "codec" => {
+                let text = norm_str(fields.get(name));
+                match text.as_str() {
+                    Some(value) if !value.trim().is_empty() => text,
+                    _ => Value::Null,
+                }
+            }
             _ => norm_int(fields.get(name)),
         };
         map.insert(name.to_string(), value);
@@ -334,7 +366,9 @@ fn read_main_state_with_conn(conn: &Connection) -> Result<VideoState, String> {
     let mut statement = conn
         .prepare(
             "SELECT key, doc_id, title, duration_ms, width, height, cover_msg, cover_sha,
-                    state_msg, sha
+                    state_msg, sha,
+                    (SELECT l.created_at FROM sync_video_local l WHERE l.key = sync_video.key),
+                    (SELECT l.codec FROM sync_video_local l WHERE l.key = sync_video.key)
              FROM sync_video
              WHERE COALESCE(deleted, 0) = 0 AND COALESCE(alias_of, '') = ''
              ORDER BY key",
@@ -362,6 +396,8 @@ fn read_main_state_with_conn(conn: &Connection) -> Result<VideoState, String> {
         let cover_sha: Option<String> = row.get(7).map_err(|e| format!("读取视频字段失败：{e}"))?;
         let state_msg: Option<i64> = row.get(8).map_err(|e| format!("读取视频字段失败：{e}"))?;
         let sha: Option<String> = row.get(9).map_err(|e| format!("读取视频字段失败：{e}"))?;
+        let created_at: Option<i64> = row.get(10).map_err(|e| format!("读取视频字段失败：{e}"))?;
+        let codec: Option<String> = row.get(11).map_err(|e| format!("读取视频字段失败：{e}"))?;
         // 主分片不完整/缺失/查询失败都算读取不健康，直接 Err 让整域跳过本轮。
         let resources = read_parts(conn, &key)?;
         // v5.1：`views_base` / `play_base_ms` 不再作为 video 主实体的同步字段
@@ -378,6 +414,8 @@ fn read_main_state_with_conn(conn: &Connection) -> Result<VideoState, String> {
             "state_msg": state_msg,
             "deleted": false,
             "sha": sha,
+            "created_at": created_at,
+            "codec": codec,
         });
         state.videos.insert(
             key.clone(),
@@ -661,6 +699,10 @@ fn apply_remote_video(conn: &Connection, entity: &VideoEntity) -> Result<RemoteA
     let cover_msg = field_i64(&entity.fields, "cover_msg");
     let cover_sha = field_opt_str(&entity.fields, "cover_sha");
     let state_msg = field_i64(&entity.fields, "state_msg");
+    let created_at = field_i64(&entity.fields, "created_at").unwrap_or(0).max(0);
+    let codec = field_opt_str(&entity.fields, "codec")
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     // 旧 v5 端仍可能把 `views_base` / `play_base_ms` 放在 video 主实体里：只读兼容，
     // 按 MAX 合并进主库列（不会用 0 回退本地进度）；v5.1 桥自己不再发布这两个字段，
     // 新进度走 `video_progress` 域。
@@ -787,6 +829,18 @@ fn apply_remote_video(conn: &Connection, entity: &VideoEntity) -> Result<RemoteA
         ],
     )
     .map_err(|error| format!("更新主库视频投影失败：{error}"))?;
+    // v5.2 静态元数据：加入时间 / 编码。只有远端给出有效值时才覆盖本机，
+    // 避免旧 v5 实体（字段缺省）把本机已有值冲掉。
+    if created_at > 0 || codec.is_some() {
+        tx.execute(
+            "UPDATE sync_video_local
+                SET created_at = CASE WHEN ?2 > 0 THEN ?2 ELSE created_at END,
+                    codec = COALESCE(?3, codec)
+              WHERE key = ?1",
+            params![entity.key, created_at, codec],
+        )
+        .map_err(|error| format!("更新主库视频时间/编码失败：{error}"))?;
+    }
     tx.commit()
         .map_err(|error| format!("提交视频落库事务失败：{error}"))?;
     Ok(RemoteApplyOutcome::Applied)
@@ -1478,6 +1532,377 @@ fn sync_video_progress<T: Transport>(
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// v5.2 共享视频活动（video_activity）：每个视频一条，不按设备拆分
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ActivityEntity {
+    doc_id: i64,
+    views_total: i64,
+    last_played_at: i64,
+    position_ms: i64,
+    position_updated_at: i64,
+    pinned: bool,
+    hidden: bool,
+    updated_at: i64,
+}
+
+#[derive(Default)]
+struct ActivityState {
+    entities: BTreeMap<i64, ActivityEntity>,
+    tombstones: BTreeSet<i64>,
+}
+
+fn parse_activity_state(value: &Value) -> ActivityState {
+    let mut state = ActivityState::default();
+    if let Some(entities) = value.get("entities").and_then(Value::as_array) {
+        for item in entities {
+            let Some(key) = item.get("key").and_then(Value::as_str) else {
+                continue;
+            };
+            if is_test_key(key) {
+                continue;
+            }
+            let Ok(doc_id) = parse_video_activity_key(key) else {
+                continue;
+            };
+            let data = item.get("data").cloned().unwrap_or(Value::Null);
+            if data.get("doc_id").and_then(Value::as_i64) != Some(doc_id) {
+                continue;
+            }
+            let number = |name: &str| -> Option<i64> {
+                let value = data.get(name).and_then(Value::as_i64).unwrap_or(0);
+                (value >= 0).then_some(value)
+            };
+            let (Some(views_total), Some(last_played_at), Some(position_ms),
+                 Some(position_updated_at), Some(updated_at)) = (
+                number("views_total"),
+                number("last_played_at"),
+                number("position_ms"),
+                number("position_updated_at"),
+                number("updated_at"),
+            ) else {
+                continue;
+            };
+            state.entities.insert(
+                doc_id,
+                ActivityEntity {
+                    doc_id,
+                    views_total,
+                    last_played_at,
+                    position_ms,
+                    position_updated_at,
+                    pinned: data
+                        .get("pinned")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    hidden: data
+                        .get("hidden")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    updated_at,
+                },
+            );
+        }
+    }
+    if let Some(tombstones) = value.get("tombstones").and_then(Value::as_array) {
+        for item in tombstones {
+            if let Some(key) = item.get("key").and_then(Value::as_str) {
+                if let Ok(doc_id) = parse_video_activity_key(key) {
+                    state.tombstones.insert(doc_id);
+                }
+            }
+        }
+    }
+    state
+}
+
+fn activity_is_empty(row: &VideoActivityRow) -> bool {
+    row.views_total <= 0
+        && row.last_played_at <= 0
+        && row.position_ms <= 0
+        && !row.pinned
+        && !row.hidden
+}
+
+fn activity_from_entity(_doc_id: i64, remote: &ActivityEntity) -> VideoActivityRow {
+    VideoActivityRow {
+        // key 由主库视频键决定，调用方填入；这里先留空。
+        key: String::new(),
+        views_total: remote.views_total,
+        last_played_at: remote.last_played_at,
+        position_ms: remote.position_ms,
+        position_updated_at: remote.position_updated_at,
+        pinned: remote.pinned,
+        hidden: remote.hidden,
+        updated_at: remote.updated_at,
+        ..VideoActivityRow::default()
+    }
+}
+
+/// 把 engine 活动记录合并进本地行。与 `wenman-sync-v5` 的
+/// `merge_video_activity` 保持同一规则，保证两端独立合并结果一致。
+fn merge_activity_row(row: &mut VideoActivityRow, remote: &ActivityEntity) -> bool {
+    let before = row.clone();
+    row.views_total = row.views_total.max(remote.views_total);
+    row.last_played_at = row.last_played_at.max(remote.last_played_at);
+    if remote.position_updated_at > row.position_updated_at
+        || (remote.position_updated_at == row.position_updated_at
+            && remote.position_ms > row.position_ms)
+    {
+        row.position_ms = remote.position_ms;
+        row.position_updated_at = remote.position_updated_at;
+    }
+    if remote.updated_at > row.updated_at {
+        row.pinned = remote.pinned;
+        row.hidden = remote.hidden;
+    }
+    row.updated_at = row.updated_at.max(remote.updated_at);
+    *row != before
+}
+
+fn activity_row_matches_entity(row: &VideoActivityRow, entity: &ActivityEntity) -> bool {
+    row.views_total == entity.views_total
+        && row.last_played_at == entity.last_played_at
+        && row.position_ms == entity.position_ms
+        && row.position_updated_at == entity.position_updated_at
+        && row.pinned == entity.pinned
+        && row.hidden == entity.hidden
+        && row.updated_at == entity.updated_at
+}
+
+fn activity_draft(doc_id: i64, row: &VideoActivityRow) -> TaskDraft {
+    TaskDraft {
+        key: video_activity_key(doc_id),
+        op: "activity.put".to_string(),
+        fields: json!({
+            "kind": "video_activity",
+            "doc_id": doc_id,
+            "views_total": row.views_total,
+            "last_played_at": row.last_played_at,
+            "position_ms": row.position_ms,
+            "position_updated_at": row.position_updated_at,
+            "pinned": row.pinned,
+            "hidden": row.hidden,
+            "updated_at": row.updated_at,
+        }),
+        resources: Vec::new(),
+    }
+}
+
+fn sync_video_activity<T: Transport>(
+    engine: &mut SyncEngine<T>,
+    conn: &Connection,
+    main: &VideoState,
+    report: &mut VideoBridgeReport,
+) -> Result<(), String> {
+    let enabled = engine
+        .domain_enabled(VIDEO_ACTIVITY_DOMAIN)
+        .map_err(|error| format!("读取 video_activity 启用状态失败：{error}"))?;
+    if !enabled {
+        return Ok(());
+    }
+    let engine_value = engine
+        .export_domain_state(VIDEO_ACTIVITY_DOMAIN)
+        .map_err(|error| format!("导出 v5 video_activity 状态失败：{error}"))?;
+    let state = parse_activity_state(&engine_value);
+
+    // 只处理当前仍存在的视频；同一 doc_id 多行时优先 `doc#` 键（字典序）。
+    let mut doc_keys: BTreeMap<i64, String> = BTreeMap::new();
+    let mut keys: Vec<&String> = main.videos.keys().collect();
+    keys.sort();
+    for key in keys {
+        if is_test_key(key) {
+            continue;
+        }
+        let column = field_i64(&main.videos[key].fields, "doc_id");
+        if let Some(doc_id) = derive_doc_id(key, column) {
+            doc_keys.entry(doc_id).or_insert_with(|| key.clone());
+        }
+    }
+
+    // 1) 播种：只有 engine 里还没有该视频的活动实体/墓碑、且本地活动表也没有行时，
+    //    才从旧 v4 字段生成一条。已有远端活动时让远端值进来，不把各设备的旧本机值
+    //    当成独立总量再次相加。
+    for (doc_id, key) in &doc_keys {
+        if state.tombstones.contains(doc_id) {
+            if vlocal::video_activity_for_key(conn, key)
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                vlocal::delete_video_activity(conn, key)
+                    .map_err(|error| format!("清理 v5 视频活动行失败：{error}"))?;
+                report.remote_activity_deletes += 1;
+            }
+            continue;
+        }
+        if vlocal::video_activity_for_key(conn, key)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            continue;
+        }
+        if state.entities.contains_key(doc_id) {
+            // 远端已有实体：下一步直接合并到本地，不从本机旧字段重新播种。
+            continue;
+        }
+        if let Some(seeded) =
+            vlocal::seed_video_activity(conn, key).map_err(|error| error.to_string())?
+        {
+            if activity_is_empty(&seeded) {
+                // 完全没有任何活动数据的视频不必占一条活动实体；第一次播放时再创建。
+                vlocal::delete_video_activity(conn, key)
+                    .map_err(|error| format!("清理空 v5 视频活动行失败：{error}"))?;
+            } else {
+                report.activity_seeded += 1;
+            }
+        }
+    }
+
+    // 2) 远端活动 → 本地（字段级合并，保留本机更新时间更晚的本地变更）。
+    for (doc_id, entity) in &state.entities {
+        let Some(key) = doc_keys.get(doc_id) else {
+            continue;
+        };
+        if state.tombstones.contains(doc_id) {
+            continue;
+        }
+        let existing = vlocal::video_activity_for_key(conn, key)
+            .map_err(|error| format!("读取 v5 视频活动行失败：{error}"))?;
+        let existed = existing.is_some();
+        let mut row = existing.unwrap_or_else(|| {
+            let mut row = activity_from_entity(*doc_id, entity);
+            row.key = key.clone();
+            row
+        });
+        let changed = merge_activity_row(&mut row, entity);
+        if changed || !existed {
+            vlocal::upsert_video_activity(conn, &row)
+                .map_err(|error| format!("写入 v5 视频活动行失败：{error}"))?;
+            report.remote_activity_upserts += 1;
+        }
+    }
+
+    // 3) 本地活动 → engine（尚未发出或比 engine 更新的本机变更）。
+    let mut drafts: Vec<TaskDraft> = Vec::new();
+    for (doc_id, key) in &doc_keys {
+        if state.tombstones.contains(doc_id) {
+            continue;
+        }
+        let Some(row) = vlocal::video_activity_for_key(conn, key)
+            .map_err(|error| format!("读取 v5 视频活动行失败：{error}"))?
+        else {
+            continue;
+        };
+        if activity_is_empty(&row) {
+            continue;
+        }
+        if let Some(entity) = state.entities.get(doc_id) {
+            if activity_row_matches_entity(&row, entity) {
+                continue;
+            }
+        }
+        drafts.push(activity_draft(*doc_id, &row));
+    }
+    if !drafts.is_empty() {
+        let submitted = drafts.len();
+        engine
+            .submit_local_change(VIDEO_ACTIVITY_DOMAIN, drafts)
+            .map_err(|error| format!("提交本地视频活动到 v5 失败：{error}"))?;
+        report.local_activity_upserts += submitted;
+    }
+
+    // 4) 保持旧 UI/旧回归测试能看到的 flags 与最近播放字段一致（只读兼容的镜像列）。
+    //    `sync_v5_video_activity` 才是共享真源；旧 v4 的逐设备观看表不再参与新排序。
+    for (doc_id, key) in &doc_keys {
+        let Some(row) = vlocal::video_activity_for_key(conn, key)
+            .map_err(|error| format!("读取 v5 视频活动行失败：{error}"))?
+        else {
+            continue;
+        };
+        let _ = doc_id;
+        conn.execute(
+            "UPDATE sync_video_local
+                SET pinned = ?2, hidden = ?3, last_played_at = ?4
+              WHERE key = ?1",
+            params![key, row.pinned as i64, row.hidden as i64, row.last_played_at],
+        )
+        .map_err(|error| format!("同步视频活动到旧本机投影失败：{error}"))?;
+    }
+
+    report.activity_rows = vlocal::list_video_activity(conn)
+        .map_err(|error| format!("统计 v5 视频活动行失败：{error}"))?
+        .len();
+    Ok(())
+}
+
+/// 把 engine 已有的 `created_at` / `codec` 反向同步到主库本机列。
+///
+/// v5.2 新字段不能靠旧版本生成的桥接基线直接判冲突：已升级的设备可能先从
+/// 远端拿到这两个字段（它们是迁移后的权威来源），另一台设备还没有升级时
+/// 本机旧值仍可能不同。规则是：**engine 已有有效新字段时以 engine 为准**；
+/// engine 没有时保留本机值，由本机在下一轮提交（首次迁移由最先升级的设备播种）。
+/// 这段必须在两侧 hash 对比前执行，否则第一轮会被误判成“两边都改且冲突”。
+fn adopt_engine_video_extras(
+    conn: &Connection,
+    main: &mut VideoState,
+    engine_state: &VideoState,
+) -> Result<usize, String> {
+    let mut updates: Vec<(String, Option<i64>, Option<String>)> = Vec::new();
+    for (key, main_entity) in main.videos.iter_mut() {
+        let Some(engine_entity) = engine_state.videos.get(key) else {
+            continue;
+        };
+        let remote_created = field_i64(&engine_entity.fields, "created_at")
+            .unwrap_or(0)
+            .max(0);
+        let remote_codec = field_opt_str(&engine_entity.fields, "codec")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let local_created = field_i64(&main_entity.fields, "created_at")
+            .unwrap_or(0)
+            .max(0);
+        let local_codec = field_opt_str(&main_entity.fields, "codec")
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let created = if remote_created > 0 {
+            remote_created
+        } else {
+            local_created
+        };
+        let codec = remote_codec.clone().or(local_codec.clone());
+        if created != local_created || codec != local_codec {
+            if let Some(object) = main_entity.fields.as_object_mut() {
+                object.insert(
+                    "created_at".to_string(),
+                    if created > 0 {
+                        Value::from(created)
+                    } else {
+                        Value::Null
+                    },
+                );
+                object.insert(
+                    "codec".to_string(),
+                    codec.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+            }
+            updates.push((key.clone(), Some(created), codec));
+        }
+    }
+    for (key, created, codec) in &updates {
+        conn.execute(
+            "UPDATE sync_video_local
+                SET created_at = CASE WHEN ?2 > 0 THEN ?2 ELSE created_at END,
+                    codec = ?3
+              WHERE key = ?1",
+            params![key, created.unwrap_or(0), codec],
+        )
+        .map_err(|error| format!("同步视频时间/编码到主库失败：{error}"))?;
+    }
+    Ok(updates.len())
+}
+
 /// 把主线 v4 视频真实投影与 v5 video 域对账。返回本次变更统计。
 ///
 /// 读主库失败/不完整时返回 `Ok(report)` 且 `skipped=true`：不提交删除、不推进基线。
@@ -1500,7 +1925,7 @@ pub fn bridge_video<T: Transport>(
         Ok(baseline) => baseline,
         Err(error) => return Ok(skipped_report(error)),
     };
-    let main = match read_main_state_with_conn(&conn) {
+    let mut main = match read_main_state_with_conn(&conn) {
         Ok(state) => state,
         Err(error) => return Ok(skipped_report(format!("读取主库视频状态失败：{error}"))),
     };
@@ -1511,6 +1936,11 @@ pub fn bridge_video<T: Transport>(
         }
     };
     let engine_state = parse_engine_state(&engine_value);
+    // v5.2 新元数据字段的迁移优先级：engine 已有有效值时以 engine 为准，先写回本机
+    // 后再参与双方 hash 对比，避免第一步升级时被旧基线误判成整条视频冲突。
+    if let Err(error) = adopt_engine_video_extras(&conn, &mut main, &engine_state) {
+        return Ok(skipped_report(error));
+    }
 
     let mut report = VideoBridgeReport::default();
     let mut local_upserts: Vec<VideoEntity> = Vec::new();
@@ -1678,9 +2108,9 @@ pub fn bridge_video<T: Transport>(
         return Ok(report);
     }
     report.baseline_rows = new_baseline.len();
-    // v5.1 视频进度：放在视频主实体对账之后（进度失败不影响已完成的视频基线；
-    // 下一轮会重试进度）。门控关闭/引擎未注册该域时内部直接跳过。
-    if let Err(error) = sync_video_progress(engine, &conn, &final_main, &mut report) {
+    // v5.2 共享视频活动：放在视频主实体对账之后（活动失败不影响已完成的视频基线；
+    // 下一轮会重试活动）。新域无需 RootPolicy，注册后即启用。
+    if let Err(error) = sync_video_activity(engine, &conn, &final_main, &mut report) {
         first_error.get_or_insert(error);
     }
     if let Some(error) = first_error {
@@ -1696,7 +2126,8 @@ mod tests {
     use wenman_sync_v5::auth::DeviceKey;
     use wenman_sync_v5::model::now_ms;
     use wenman_sync_v5::{
-        MemoryTransport, SyncEngine, VideoDomainAdapter, VideoProgressDomainAdapter,
+        MemoryTransport, SyncEngine, VideoActivityDomainAdapter, VideoDomainAdapter,
+        VideoProgressDomainAdapter,
     };
 
     fn temp_db(name: &str) -> std::path::PathBuf {
@@ -1737,6 +2168,19 @@ mod tests {
     fn make_engine(transport: &MemoryTransport, name: &str) -> SyncEngine<MemoryTransport> {
         let mut engine = SyncEngine::open_in_memory(transport.clone(), name, "test").unwrap();
         engine.register_domain(Box::new(VideoDomainAdapter)).unwrap();
+        engine.onboard(now_ms()).unwrap();
+        engine
+    }
+
+    fn make_activity_engine(
+        transport: &MemoryTransport,
+        name: &str,
+    ) -> SyncEngine<MemoryTransport> {
+        let mut engine = SyncEngine::open_in_memory(transport.clone(), name, "test").unwrap();
+        engine.register_domain(Box::new(VideoDomainAdapter)).unwrap();
+        engine
+            .register_domain(Box::new(VideoActivityDomainAdapter))
+            .unwrap();
         engine.onboard(now_ms()).unwrap();
         engine
     }
@@ -2455,6 +2899,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "v5.2：共享 video_activity 取代了按设备的 video_progress"]
     fn video_progress_round_trip_lww_and_mirror() {
         let db_a = temp_db("vp-a");
         let db_b = temp_db("vp-b");
@@ -2561,6 +3006,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "v5.2：共享 video_activity 不再受 RootPolicy/设备 quorum 门控"]
     fn video_progress_bridge_waits_for_policy_and_quorum() {
         let db_a = temp_db("vp-gate-a");
         let db_b = temp_db("vp-gate-b");
@@ -2877,5 +3323,102 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn video_activity_round_trips_as_one_shared_record_per_video() {
+        let db_a = temp_db("va-a");
+        let db_b = temp_db("va-b");
+        let dir_a = db_a.parent().unwrap().to_path_buf();
+        let dir_b = db_b.parent().unwrap().to_path_buf();
+        seed_video(&db_a);
+        {
+            let conn = store::open_db(&db_a).unwrap();
+            conn.execute(
+                "UPDATE sync_video_local
+                    SET created_at = 12345, codec = 'avc1'
+                  WHERE key = 'doc#9001'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_video_views (key, dev, n) VALUES ('doc#9001', 'old-device', 5)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sync_video_play (key, dev, pos_ms, \"order\")
+                 VALUES ('doc#9001', 'old-device', 500, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        let _ = store::open_db(&db_b).unwrap();
+        let transport = MemoryTransport::new();
+        let mut a = make_activity_engine(&transport, "desktop");
+        let mut b = make_activity_engine(&transport, "phone");
+
+        let r1 = bridge_video(&mut a, &db_a).unwrap();
+        assert_eq!(r1.activity_seeded, 1);
+        assert_eq!(r1.local_activity_upserts, 1, "活动实际值提交 activity.put");
+        a.tick(now_ms()).unwrap();
+        b.tick(now_ms()).unwrap();
+        let r2 = bridge_video(&mut b, &db_b).unwrap();
+        assert_eq!(r2.remote_activity_upserts, 1);
+
+        let conn_b = store::open_db(&db_b).unwrap();
+        let activity_b = vlocal::video_activity_for_key(&conn_b, "doc#9001")
+            .unwrap()
+            .expect("B 本地活动");
+        assert_eq!(activity_b.views_total, 8, "views_base=3 + 旧设备 5");
+        assert_eq!(activity_b.position_ms, 500);
+        let (created_b, codec_b): (i64, Option<String>) = conn_b
+            .query_row(
+                "SELECT created_at, codec FROM sync_video_local WHERE key = 'doc#9001'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(created_b, 12345);
+        assert_eq!(codec_b.as_deref(), Some("avc1"));
+
+        // B 观看一次、播放到 800ms、置顶：全部更新同一活动实体。
+        let video_b: i64 = conn_b
+            .query_row(
+                "SELECT id FROM sync_video_local WHERE key = 'doc#9001'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let t = now_ms();
+        let bumped = vlocal::bump_video_activity_view(&conn_b, video_b, t)
+            .unwrap()
+            .unwrap();
+        assert_eq!(bumped.views_total, 9);
+        vlocal::set_video_activity_progress(&conn_b, video_b, 800, t + 1).unwrap();
+        vlocal::set_flags(&conn_b, &[video_b], Some(true), Some(false)).unwrap();
+        drop(conn_b);
+
+        let rb = bridge_video(&mut b, &db_b).unwrap();
+        assert_eq!(rb.local_activity_upserts, 1);
+        b.tick(now_ms()).unwrap();
+        a.tick(now_ms()).unwrap();
+        let ra = bridge_video(&mut a, &db_a).unwrap();
+        assert_eq!(ra.remote_activity_upserts, 1);
+        let conn_a = store::open_db(&db_a).unwrap();
+        let activity_a = vlocal::video_activity_for_key(&conn_a, "doc#9001")
+            .unwrap()
+            .expect("A 本地活动");
+        assert_eq!(activity_a.views_total, 9);
+        assert_eq!(activity_a.position_ms, 800);
+        assert!(activity_a.pinned);
+        let rows = store::list_videos(&conn_a).unwrap();
+        assert_eq!(rows[0].views_total, 9);
+        assert!(rows[0].pinned);
+        assert_eq!(vlocal::progress(&conn_a, rows[0].id).unwrap(), 800);
+        drop(conn_a);
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
     }
 }

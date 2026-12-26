@@ -54,7 +54,7 @@ fn user_version(conn: &Connection) -> Result<i32> {
 ///
 /// 教训：**判断"能不能改一个迁移"的依据是"有没有库跑过它"，不是"有没有提交过"。**
 /// 开发机上反复跑测试就会留下跑过的库。所以规则就一条：加列/改表一律新开一个版本号。
-pub const SCHEMA_VERSION: i32 = 49;
+pub const SCHEMA_VERSION: i32 = 50;
 
 fn set_user_version(conn: &Connection, version: i32) -> Result<()> {
     conn.execute_batch(&format!("PRAGMA user_version = {version};"))?;
@@ -1144,6 +1144,30 @@ fn migrate_v49(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// v5.2：视频共享活动表。一个视频一行，供 v5 `video_activity` 域桥接和 UI 读取。
+///
+/// `sync_video_views` / `sync_video_play` / `sync_video_local` 只作为首次播种来源，
+/// 之后共享观看数、续播、最近播放与置顶/隐藏均以本表为准。
+fn migrate_v50(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS sync_v5_video_activity (
+            key                 TEXT PRIMARY KEY,
+            views_total         INTEGER NOT NULL DEFAULT 0,
+            last_played_at      INTEGER NOT NULL DEFAULT 0,
+            position_ms         INTEGER NOT NULL DEFAULT 0,
+            position_updated_at INTEGER NOT NULL DEFAULT 0,
+            pinned              INTEGER NOT NULL DEFAULT 0,
+            hidden              INTEGER NOT NULL DEFAULT 0,
+            updated_at          INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_sync_v5_video_activity_updated
+            ON sync_v5_video_activity(updated_at);
+        "#,
+    )?;
+    Ok(())
+}
+
 // ============================================================================
 // 音频：读写
 // ============================================================================
@@ -2210,6 +2234,12 @@ pub fn open_db(path: &Path) -> Result<Connection> {
     if user_version(&conn)? < 49 {
         migrate_v49(&conn)?;
         set_user_version(&conn, 49)?;
+    }
+    // v5.2 视频共享活动表：每个视频一条（观看数、续播、最近播放、置顶/隐藏）。
+    // 只建表；初次数据由 v5 视频桥从旧字段一次性播种，避免把本机旧值直接当全局值。
+    if user_version(&conn)? < 50 {
+        migrate_v50(&conn)?;
+        set_user_version(&conn, 50)?;
     }
 
     ensure_indexes(&conn)?;
@@ -11805,6 +11835,11 @@ pub struct VideoItemRow {
     pub hidden: bool,
     /// 最近一次播放时间（毫秒时间戳，0 = 没看过）。排序引擎的 F1。
     pub last_played_at: i64,
+    /// 跨设备稳定身份（`doc#<doc_id>` 的数字形式；本地上传草稿为空）。
+    /// v5.2 起排序打散/最终 tie-break 用它，保证 iOS/安卓结果一致。
+    pub doc_id: Option<i64>,
+    /// 共享视频封面消息号（有无封面是排序 F7 的跨设备一致依据）。
+    pub cover_msg: Option<i64>,
 }
 
 /// 一片视频（一条 Telegram 消息 + 它在原文件里的字节区间）。
@@ -12407,15 +12442,16 @@ mod source_state_tests {
     }
 
     #[test]
-    fn schema_version_is_49_and_the_local_tables_exist() {
+    fn schema_version_is_50_and_the_local_tables_exist() {
         let dir = tempdir().expect("临时目录");
         let conn = open_db(&dir.path().join("wenman.db")).expect("开库");
-        assert_eq!(user_version(&conn).expect("版本"), 49);
-        assert_eq!(SCHEMA_VERSION, 49);
+        assert_eq!(user_version(&conn).expect("版本"), 50);
+        assert_eq!(SCHEMA_VERSION, 50);
         for table in [
             "sync_video_local",
             "sync_video_local_state",
             "sync_video_part_backup",
+            "sync_v5_video_activity",
             "audio_album_ids",
         ] {
             let count: i64 = conn

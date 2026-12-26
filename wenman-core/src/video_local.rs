@@ -621,14 +621,22 @@ SELECT l.id,
        (SELECT MAX(p.channel_id) FROM sync_video_part p WHERE p.key = l.key),
        CASE WHEN COALESCE(s.deleted, 0) != 0 OR l.status = 'deleted' THEN 'deleted' ELSE l.status END,
        l.created_at,
-       COALESCE((SELECT p.pos_ms FROM sync_video_play p
+       COALESCE(a.position_ms,
+                (SELECT p.pos_ms FROM sync_video_play p
                   WHERE p.key = l.key ORDER BY p."order" DESC LIMIT 1),
                 s.play_base_ms, 0),
-       COALESCE(s.views_base, 0)
-         + COALESCE((SELECT SUM(w.n) FROM sync_video_views w WHERE w.key = l.key), 0),
-       l.pinned, l.hidden, l.last_played_at
+       COALESCE(a.views_total,
+                COALESCE(s.views_base, 0)
+                  + COALESCE((SELECT SUM(w.n) FROM sync_video_views w WHERE w.key = l.key), 0)),
+       COALESCE(a.pinned, l.pinned),
+       COALESCE(a.hidden, l.hidden),
+       COALESCE(a.last_played_at, l.last_played_at),
+       s.cover_msg,
+       s.doc_id,
+       l.key
   FROM sync_video_local l
   LEFT JOIN sync_video s ON s.key = l.key
+  LEFT JOIN sync_v5_video_activity a ON a.key = l.key
 "#;
 
 fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoItemRow> {
@@ -651,6 +659,13 @@ fn map_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoItemRow> {
         pinned: row.get::<_, i64>(15)? != 0,
         hidden: row.get::<_, i64>(16)? != 0,
         last_played_at: row.get(17)?,
+        cover_msg: row.get(18)?,
+        doc_id: {
+            let key: String = row.get(20)?;
+            key.strip_prefix("doc#")
+                .and_then(|value| value.parse::<i64>().ok())
+                .or(row.get::<_, Option<i64>>(19)?)
+        },
     })
 }
 
@@ -1074,6 +1089,7 @@ pub fn progress(conn: &Connection, video_id: i64) -> Result<i64> {
     };
     Ok(conn.query_row(
         r#"SELECT COALESCE(
+                  (SELECT position_ms FROM sync_v5_video_activity WHERE key = ?1),
                   (SELECT pos_ms FROM sync_video_play p WHERE p.key = ?1
                     ORDER BY p."order" DESC LIMIT 1),
                   (SELECT play_base_ms FROM sync_video WHERE key = ?1), 0)"#,
@@ -1087,7 +1103,11 @@ pub fn progress_updated_at(conn: &Connection, video_id: i64) -> Result<i64> {
         return Ok(0);
     };
     Ok(conn.query_row(
-        r#"SELECT COALESCE(MAX("order"), 0) FROM sync_video_play WHERE key = ?1"#,
+        r#"SELECT COALESCE(
+                  (SELECT NULLIF(position_updated_at, 0)
+                     FROM sync_v5_video_activity WHERE key = ?1),
+                  (SELECT MAX("order") FROM sync_video_play WHERE key = ?1),
+                  0)"#,
         [key],
         |row| row.get(0),
     )?)
@@ -1585,6 +1605,8 @@ pub fn set_flags(
             )?;
         }
     }
+    // v5.2：置顶/隐藏是共享偏好，写入视频活动表，桥接下一次 tick 会提交。
+    set_video_activity_flags(conn, video_ids, pinned, hidden, now_ms())?;
     Ok(changed)
 }
 
@@ -2318,7 +2340,7 @@ pub fn set_progress_at(
     conn: &Connection,
     video_id: i64,
     position_ms: i64,
-    _updated_at_ms: i64,
+    updated_at_ms: i64,
 ) -> Result<()> {
     let Some(key) = key_of(conn, video_id)? else {
         return Ok(());
@@ -2340,6 +2362,13 @@ pub fn set_progress_at(
                "order" = excluded."order"
             WHERE excluded."order" >= sync_video_play."order""#,
         params![key, dev, position_ms.max(0), next_order],
+    )?;
+    // v5.2：同时写共享活动表的续播位置（单视频一条，不再按设备）。
+    set_video_activity_progress(
+        conn,
+        video_id,
+        position_ms,
+        if updated_at_ms > 0 { updated_at_ms } else { now_ms() },
     )?;
     Ok(())
 }
@@ -2473,6 +2502,243 @@ pub fn bump_views(conn: &Connection, video_id: i64) -> Result<i64> {
         [video_id],
         |row| row.get(0),
     )?)
+}
+
+/// v5.2 共享视频活动行（一个视频一条；全设备共同使用）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VideoActivityRow {
+    pub key: String,
+    pub views_total: i64,
+    pub last_played_at: i64,
+    pub position_ms: i64,
+    pub position_updated_at: i64,
+    pub pinned: bool,
+    pub hidden: bool,
+    pub updated_at: i64,
+}
+
+fn row_to_activity(row: &rusqlite::Row<'_>) -> rusqlite::Result<VideoActivityRow> {
+    Ok(VideoActivityRow {
+        key: row.get(0)?,
+        views_total: row.get(1)?,
+        last_played_at: row.get(2)?,
+        position_ms: row.get(3)?,
+        position_updated_at: row.get(4)?,
+        pinned: row.get::<_, i64>(5)? != 0,
+        hidden: row.get::<_, i64>(6)? != 0,
+        updated_at: row.get(7)?,
+    })
+}
+
+pub fn video_activity_for_key(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<VideoActivityRow>> {
+    Ok(conn
+        .query_row(
+            "SELECT key, views_total, last_played_at, position_ms, position_updated_at,
+                    pinned, hidden, updated_at
+               FROM sync_v5_video_activity WHERE key = ?1",
+            [key],
+            row_to_activity,
+        )
+        .optional()?)
+}
+
+pub fn list_video_activity(conn: &Connection) -> Result<Vec<VideoActivityRow>> {
+    let mut statement = conn.prepare(
+        "SELECT key, views_total, last_played_at, position_ms, position_updated_at,
+                pinned, hidden, updated_at
+           FROM sync_v5_video_activity ORDER BY key",
+    )?;
+    let rows = statement.query_map([], row_to_activity)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub fn upsert_video_activity(conn: &Connection, activity: &VideoActivityRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sync_v5_video_activity
+            (key, views_total, last_played_at, position_ms, position_updated_at,
+             pinned, hidden, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(key) DO UPDATE SET
+             views_total = excluded.views_total,
+             last_played_at = excluded.last_played_at,
+             position_ms = excluded.position_ms,
+             position_updated_at = excluded.position_updated_at,
+             pinned = excluded.pinned,
+             hidden = excluded.hidden,
+             updated_at = excluded.updated_at",
+        params![
+            activity.key,
+            activity.views_total.max(0),
+            activity.last_played_at.max(0),
+            activity.position_ms.max(0),
+            activity.position_updated_at.max(0),
+            activity.pinned as i64,
+            activity.hidden as i64,
+            activity.updated_at.max(0),
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn delete_video_activity(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM sync_v5_video_activity WHERE key = ?1",
+        [key],
+    )?;
+    Ok(())
+}
+
+/// 首次为某条视频生成共享活动行：从旧 v4 字段播种（只在本表尚无行时执行）。
+///
+/// 观看数 = `views_base + SUM(sync_video_views.n)`；续播 = 旧播放表最新一条；
+/// 最近播放、置顶/隐藏取本机旧值；时间戳取旧值中可见的最大时间，绝不写成“刚刚”。
+pub fn seed_video_activity(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<VideoActivityRow>> {
+    if let Some(existing) = video_activity_for_key(conn, key)? {
+        return Ok(Some(existing));
+    }
+    let legacy: Option<(i64, i64, i64, i64, i64, i64)> = conn
+        .query_row(
+            "SELECT
+                CASE WHEN s.key IS NULL
+                     THEN COALESCE(l.views_local, 0)
+                     ELSE COALESCE(s.views_base, 0)
+                          + COALESCE((SELECT SUM(w.n) FROM sync_video_views w WHERE w.key = l.key), 0)
+                END,
+                COALESCE(l.last_played_at, 0),
+                COALESCE((SELECT pos_ms FROM sync_video_play p
+                           WHERE p.key = l.key ORDER BY p.\"order\" DESC LIMIT 1),
+                         s.play_base_ms, 0),
+                COALESCE(l.pinned, 0),
+                COALESCE(l.hidden, 0),
+                MAX(COALESCE(l.updated_at, 0), COALESCE(l.last_played_at, 0))
+              FROM sync_video_local l
+              LEFT JOIN sync_video s ON s.key = l.key
+             WHERE l.key = ?1",
+            [key],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((views, last_played, position, pinned, hidden, updated)) = legacy else {
+        return Ok(None);
+    };
+    let activity = VideoActivityRow {
+        key: key.to_string(),
+        views_total: views.max(0),
+        last_played_at: last_played.max(0),
+        position_ms: position.max(0),
+        // 旧表没有进度更新时间：用最近播放时间做迁移时间；没有播放时间则保持 0，
+        // 让后续能由任意一台真实设备的新进度覆盖。
+        position_updated_at: last_played.max(0),
+        pinned: pinned != 0,
+        hidden: hidden != 0,
+        updated_at: updated.max(0),
+    };
+    upsert_video_activity(conn, &activity)?;
+    Ok(Some(activity))
+}
+
+pub fn ensure_video_activity(
+    conn: &Connection,
+    key: &str,
+) -> Result<Option<VideoActivityRow>> {
+    seed_video_activity(conn, key)
+}
+
+/// 记一次播放开始：共享观看数 +1、最近播放更新为 `at_ms`。
+pub fn bump_video_activity_view(
+    conn: &Connection,
+    video_id: i64,
+    at_ms: i64,
+) -> Result<Option<VideoActivityRow>> {
+    let Some(key) = key_of(conn, video_id)? else {
+        return Ok(None);
+    };
+    let Some(mut activity) = seed_video_activity(conn, &key)? else {
+        return Ok(None);
+    };
+    let at = at_ms.max(0);
+    activity.views_total = activity.views_total.saturating_add(1);
+    activity.last_played_at = activity.last_played_at.max(at);
+    activity.updated_at = activity.updated_at.max(at);
+    upsert_video_activity(conn, &activity)?;
+    Ok(Some(activity))
+}
+
+/// 保存共享续播位置。`at_ms` 比旧进度时间更早时仍更新本地位置，但时间戳不倒退；
+/// 同步层会按时间戳做 LWW。
+pub fn set_video_activity_progress(
+    conn: &Connection,
+    video_id: i64,
+    position_ms: i64,
+    at_ms: i64,
+) -> Result<Option<VideoActivityRow>> {
+    let Some(key) = key_of(conn, video_id)? else {
+        return Ok(None);
+    };
+    let Some(mut activity) = seed_video_activity(conn, &key)? else {
+        return Ok(None);
+    };
+    let at = at_ms.max(0);
+    activity.position_ms = position_ms.max(0);
+    activity.position_updated_at = activity.position_updated_at.max(at);
+    if activity.position_updated_at == 0 {
+        activity.position_updated_at = at;
+    }
+    activity.updated_at = activity.updated_at.max(at);
+    upsert_video_activity(conn, &activity)?;
+    Ok(Some(activity))
+}
+
+/// 更新共享置顶/隐藏。`None` 表示该项不动。`at_ms` 用于让本次修改压过旧时间戳。
+pub fn set_video_activity_flags(
+    conn: &Connection,
+    video_ids: &[i64],
+    pinned: Option<bool>,
+    hidden: Option<bool>,
+    at_ms: i64,
+) -> Result<usize> {
+    let mut changed = 0usize;
+    for video_id in video_ids {
+        let Some(key) = key_of(conn, *video_id)? else {
+            continue;
+        };
+        let Some(mut activity) = seed_video_activity(conn, &key)? else {
+            continue;
+        };
+        if let Some(value) = pinned {
+            activity.pinned = value;
+        }
+        if let Some(value) = hidden {
+            activity.hidden = value;
+        }
+        let at = at_ms.max(0);
+        activity.updated_at = activity.updated_at.max(at);
+        if activity.position_updated_at > 0 {
+            activity.updated_at = activity.updated_at.max(activity.position_updated_at);
+        }
+        upsert_video_activity(conn, &activity)?;
+        changed += 1;
+    }
+    Ok(changed)
 }
 
 pub fn mark_tombstone(conn: &Connection, source_path: &str) -> Result<()> {
