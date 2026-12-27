@@ -26,7 +26,7 @@ jobs:
   build:
     # macos-latest 当前会落到容量紧张的 macos-26-arm64；固定在 macos-15
     # 上构建这个 iOS 16.3 目标，避免长时间等待运行器。
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
 
     steps:
