@@ -142,18 +142,25 @@ struct MusicCoverArtwork: View {
     }
 
     var body: some View {
-        Group {
-            if hasArtwork {
-                MusicArtworkView(
-                    coverThumb: coverThumb,
-                    localURL: localURL,
-                    title: title,
-                    maxPixelSize: maxPixelSize
-                )
-            } else {
-                MusicWaveformPlaceholder(lineWidth: placeholderLineWidth)
+        // 封面一律是方形容器：长海报/竖图不能把卡片撑高。
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .overlay {
+                Group {
+                    if hasArtwork {
+                        MusicArtworkView(
+                            coverThumb: coverThumb,
+                            localURL: localURL,
+                            title: title,
+                            maxPixelSize: maxPixelSize
+                        )
+                    } else {
+                        MusicWaveformPlaceholder(lineWidth: placeholderLineWidth)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }
+            .clipped()
     }
 }
 
@@ -267,23 +274,15 @@ struct PowerampCircleGridCell: View {
     var body: some View {
         Button(action: onTap) {
             VStack(spacing: 8) {
-                GeometryReader { geometry in
-                    let side = max(0, min(geometry.size.width, geometry.size.height))
-                    MusicCoverArtwork(
-                        coverThumb: coverThumb,
-                        localURL: localURL,
-                        title: title,
-                        placeholderLineWidth: 5
-                    )
-                    .frame(width: side, height: side)
-                    .clipShape(Circle())
-                    .frame(
-                        maxWidth: .infinity,
-                        maxHeight: .infinity,
-                        alignment: .center
-                    )
-                }
+                MusicCoverArtwork(
+                    coverThumb: coverThumb,
+                    localURL: localURL,
+                    title: title,
+                    placeholderLineWidth: 5,
+                    maxPixelSize: 512
+                )
                 .aspectRatio(1, contentMode: .fit)
+                .clipShape(Circle())
                 .padding(.horizontal, 14)
                 .padding(.top, 14)
 
