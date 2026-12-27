@@ -4,7 +4,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-// MARK: - 闃呰璁剧疆妯″瀷
+// MARK: - 阅读设置模型
 
 enum NovelReaderMode: String, CaseIterable, Identifiable {
     case vertical
@@ -14,8 +14,8 @@ enum NovelReaderMode: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .vertical: return "涓婁笅婊氬姩"
-        case .paged: return "宸﹀彸缈婚〉"
+        case .vertical: return "上下滚动"
+        case .paged: return "左右翻页"
         }
     }
 
@@ -43,7 +43,7 @@ enum NovelReaderDefaults {
     static let latinFontKey = "wenman.ios.novel.reader.latinFont"
 }
 
-// MARK: - 瀛椾綋
+// MARK: - 字体
 
 enum NovelReaderFontCatalog {
     struct ChineseFontOption: Identifiable, Equatable {
@@ -56,33 +56,33 @@ enum NovelReaderFontCatalog {
     static let allChinese: [ChineseFontOption] = [
         ChineseFontOption(
             id: "system",
-            name: "绯荤粺锛堣嫻鏂癸級",
+            name: "系统（苹方）",
             candidates: [],
-            note: "iOS 榛樿涓枃鐣岄潰瀛椾綋"
+            note: "iOS 默认中文界面字体"
         ),
         ChineseFontOption(
             id: "kaiti",
-            name: "妤蜂綋",
+            name: "楷体",
             candidates: [
                 "Kaiti SC", "STKaitiSC-Regular", "KaitiSC-Regular",
                 "STKaiti-SC-Regular", "Kaiti SC Regular",
             ],
-            note: "绯荤粺鍐呯疆妤蜂綋"
+            note: "系统内置楷体"
         ),
         ChineseFontOption(
             id: "songti",
-            name: "瀹嬩綋",
+            name: "宋体",
             candidates: [
                 "Songti SC", "STSongti-SC-Regular", "SongtiSC-Regular",
                 "STSongti-SC-Light", "Songti SC Regular",
             ],
-            note: "绯荤粺鍐呯疆瀹嬩綋"
+            note: "系统内置宋体"
         ),
         ChineseFontOption(
             id: "chillkai",
-            name: "瀵掕潐姝ｆシ浣?,
+            name: "寒蝉正楷体",
             candidates: ["ChillKai", "ChillKai-Regular"],
-            note: "闅?App 鍐呯疆锛圤FL-1.1锛?
+            note: "随 App 内置（OFL-1.1）"
         ),
     ]
 
@@ -100,12 +100,13 @@ enum NovelReaderFontCatalog {
         ),
         LatinFontOption(
             id: "system",
-            name: "绯荤粺瀛椾綋",
+            name: "系统字体",
             candidates: []
         ),
     ]
 
-    /// 鍙垪鍑烘湰鏈虹湡鐨勮兘瑙ｆ瀽鍑烘潵鐨勫瓧浣擄紝閬垮厤閫変腑鍚庡洖閫€鎴愬埆鐨勬牱瀛愬嵈娌℃湁鎻愮ず銆?    static var availableChinese: [ChineseFontOption] {
+    /// 只列出本机真的能解析出来的字体，避免选中后回退成别的样子却没有提示。
+    static var availableChinese: [ChineseFontOption] {
         allChinese.filter { option in
             option.id == "system" || resolveChinese(option, size: 17, bold: false) != nil
         }
@@ -172,7 +173,7 @@ enum NovelReaderFontCatalog {
     }
 
     static func displayName(forChinese id: String) -> String {
-        allChinese.first(where: { $0.id == id })?.name ?? "绯荤粺锛堣嫻鏂癸級"
+        allChinese.first(where: { $0.id == id })?.name ?? "系统（苹方）"
     }
 
     static func displayName(forLatin id: String) -> String {
@@ -187,7 +188,8 @@ enum NovelReaderFontCatalog {
     }
 }
 
-// MARK: - 涓タ鏂囨贩鎺?
+// MARK: - 中西文混排
+
 enum NovelReaderTypography {
     struct Options {
         let fontSize: Double
@@ -196,7 +198,9 @@ enum NovelReaderTypography {
         let latinFontID: String
     }
 
-    /// 鎶婃枃鏈媶鎴愨€淎SCII 鍙瀛楃锛堟暟瀛?鑻辨枃/鍗婅绗﹀彿锛夆€濆拰鈥滃叾浣欙紙涓枃/鍏ㄨ鏍囩偣锛夆€?    /// 涓ょ被杩炵画 run锛屽垎鍒 Times New Roman 涓庝腑鏂囧瓧浣撱€?    static func runs(in text: String) -> [(text: String, latin: Bool)] {
+    /// 把文本拆成“ASCII 可见字符（数字/英文/半角符号）”和“其余（中文/全角标点）”
+    /// 两类连续 run，分别套 Times New Roman 与中文字体。
+    static func runs(in text: String) -> [(text: String, latin: Bool)] {
         var result: [(String, Bool)] = []
         var buffer = String.UnicodeScalarView()
         var currentLatin: Bool?
@@ -253,7 +257,8 @@ enum NovelReaderTypography {
         )
     }
 
-    /// 绾靛悜婊氬姩娈佃惤锛欰ttributedString 鍙甫瀛椾綋锛岃璺濅氦缁?SwiftUI Text.lineSpacing銆?    static func swiftUI(
+    /// 纵向滚动段落：AttributedString 只带字体，行距交给 SwiftUI Text.lineSpacing。
+    static func swiftUI(
         _ text: String,
         options: Options,
         bold: Bool = false,
@@ -277,7 +282,8 @@ enum NovelReaderTypography {
         return result
     }
 
-    /// 缈婚〉妯″紡锛歂SAttributedString 甯﹀畬鏁存钀芥牱寮忥紝浜ょ粰 CoreText 鍒嗛〉涓庣粯鍒躲€?    static func paragraphAttributedString(
+    /// 翻页模式：NSAttributedString 带完整段落样式，交给 CoreText 分页与绘制。
+    static func paragraphAttributedString(
         _ text: String,
         options: Options,
         bold: Bool = false,
@@ -322,13 +328,15 @@ enum NovelReaderTypography {
         return result
     }
 
-    /// 缈婚〉妯″紡鐨勬暣绔犳鏂囷細绔犺妭鏍囬 + 姝ｆ枃娈佃惤锛岄〉涓庨〉鍏辩敤鍚屼竴浠藉睘鎬т覆銆?    static func chapterAttributedString(
+    /// 翻页模式的整章正文：章节标题 + 正文段落，页与页共用同一份属性串。
+    static func chapterAttributedString(
         chapter: NovelRemoteLoadedChapter,
         options: Options
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
-        // 娈佃惤鏍峰紡鎸傚湪娈垫湯鎹㈣绗︿笂锛屾墍浠ユ崲琛屽繀椤诲拰姝ｆ枃鏀惧湪鍚屼竴浠藉睘鎬т覆閲岋紝
-        // 鍚﹀垯琛岃窛/娈佃窛浼氳鏃犲睘鎬х殑 "\n" 瑕嗙洊銆?        let heading = paragraphAttributedString(
+        // 段落样式挂在段末换行符上，所以换行必须和正文放在同一份属性串里，
+        // 否则行距/段距会被无属性的 "\n" 覆盖。
+        let heading = paragraphAttributedString(
             chapter.heading + "\n",
             options: options,
             bold: true,
@@ -339,7 +347,7 @@ enum NovelReaderTypography {
         if chapter.paragraphs.isEmpty {
             result.append(
                 paragraphAttributedString(
-                    "杩欎竴绔犺繕娌℃湁姝ｆ枃銆?,
+                    "这一章还没有正文。",
                     options: options
                 )
             )
@@ -359,10 +367,12 @@ enum NovelReaderTypography {
     }
 }
 
-// MARK: - CoreText 鍒嗛〉
+// MARK: - CoreText 分页
 
 enum NovelReaderPagination {
-    /// 鐢?CTFramesetter 鍦ㄥ浐瀹氶〉闈㈠昂瀵镐笂閫愰〉鍙栧彲瑙佸瓧绗﹁寖鍥达紱椤电爜涓嶆槸鎸夊瓧鏁?    /// 纭垏锛岃€屾槸鍜岀湡瀹炴帓鐗堢粨鏋滀竴鑷淬€傚垎椤典笌缁樺埗浣跨敤鍚屼竴浠?NSAttributedString銆?    static func paginate(
+    /// 用 CTFramesetter 在固定页面尺寸上逐页取可见字符范围；页码不是按字数
+    /// 硬切，而是和真实排版结果一致。分页与绘制使用同一份 NSAttributedString。
+    static func paginate(
         attributed: NSAttributedString,
         pageSize: CGSize
     ) -> [NSRange] {
@@ -402,7 +412,8 @@ enum NovelReaderPagination {
     }
 }
 
-// MARK: - 缈婚〉椤靛璞?
+// MARK: - 翻页页对象
+
 struct NovelPageRef: Hashable {
     let chapterIndex: Int
     let pageIndex: Int
@@ -428,7 +439,7 @@ final class NovelReaderProgressRelay: ObservableObject {
     @Published var chapterIndex: Int = 0
 }
 
-// MARK: - 闃呰鍣ㄧ姸鎬佹満
+// MARK: - 阅读器状态机
 
 @MainActor
 final class NovelReaderViewModel: ObservableObject {
@@ -479,7 +490,8 @@ final class NovelReaderViewModel: ObservableObject {
         self.progressRelay.chapterIndex = safeIndex
     }
 
-    // MARK: 鍚姩涓庨厤缃?
+    // MARK: 启动与配置
+
     func start(options newOptions: NovelReaderOptions, pageSize newSize: CGSize) async {
         guard !started else {
             await updateConfiguration(options: newOptions, pageSize: newSize)
@@ -528,7 +540,9 @@ final class NovelReaderViewModel: ObservableObject {
             pageList = []
             paginationRevision += 1
             if optionsChanged || previousMode != .vertical {
-                // 瀛椾綋/瀛楀彿/琛岃窛鍙樺寲鍚庡唴瀹归珮搴︿細鍙橈紝鎸夊綋鍓嶇珷鑺傜櫨鍒嗘瘮閲嶆柊瀹氫綅锛?                // 涓嶈 ScrollView 鍋滃湪鏃у儚绱犲亸绉讳笂瀵艰嚧鈥滀綅缃涪浜嗏€濄€?                scrollRequest = NovelScrollRequest(
+                // 字体/字号/行距变化后内容高度会变，按当前章节百分比重新定位，
+                // 不让 ScrollView 停在旧像素偏移上导致“位置丢了”。
+                scrollRequest = NovelScrollRequest(
                     chapter: chapterIndex,
                     percent: percent,
                     token: UUID()
@@ -537,7 +551,7 @@ final class NovelReaderViewModel: ObservableObject {
         }
     }
 
-    // MARK: 绔犺妭鍔犺浇
+    // MARK: 章节加载
 
     @discardableResult
     func loadChapter(
@@ -569,7 +583,7 @@ final class NovelReaderViewModel: ObservableObject {
 
         let chapter = chapters[index]
         guard let messageId = chapter.messageId ?? chapterMessages[chapter.id]?.messageId else {
-            errors[index] = "棰戦亾閲屾病鏈夎繖涓€绔犵殑姝ｆ枃锛岃杩斿洖涔︽灦涓嬫媺鍒锋柊鍚庡啀璇曘€?
+            errors[index] = "频道里没有这一章的正文，请返回书架下拉刷新后再试。"
             return nil
         }
         let result = await NovelRemoteCache.shared.messageText(
@@ -585,7 +599,7 @@ final class NovelReaderViewModel: ObservableObject {
             guard let payload = NovelRemoteChapterParser.parse(text),
                 let content = payload.content
             else {
-                errors[index] = "杩欎竴绔犵殑姝ｆ枃鏍煎紡鏃犳硶璇嗗埆銆?
+                errors[index] = "这一章的正文格式无法识别。"
                 return nil
             }
             let manifestTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -637,7 +651,7 @@ final class NovelReaderViewModel: ObservableObject {
         return await loadChapter(index, forceRefresh: true)
     }
 
-    // MARK: 绾靛悜婊氬姩浣嶇疆
+    // MARK: 纵向滚动位置
 
     func verticalPositionDidChange(index: Int, percent value: Double) {
         guard chapters.indices.contains(index) else { return }
@@ -660,7 +674,8 @@ final class NovelReaderViewModel: ObservableObject {
             saveProgressDebounced()
         }
 
-        // 宸茬粡鍔犺浇涓嬩竴绔犳椂缁х画寰€鍚庨鍙栦竴绔狅紝淇濊瘉婊氬埌绔犲熬鏃舵鏂囧凡缁忓氨缁€?        let next = index + 1
+        // 已经加载下一章时继续往后预取一章，保证滚到章尾时正文已经就绪。
+        let next = index + 1
         guard chapters.indices.contains(next) else { return }
         if loaded[next] != nil {
             let afterNext = next + 1
@@ -672,7 +687,7 @@ final class NovelReaderViewModel: ObservableObject {
         }
     }
 
-    // MARK: 缈婚〉妯″紡
+    // MARK: 翻页模式
 
     func attributedString(for chapter: Int) -> NSAttributedString? {
         attributedCache[chapter]
@@ -689,8 +704,9 @@ final class NovelReaderViewModel: ObservableObject {
     func setPageIndexFromReader(_ newIndex: Int) {
         guard pageList.indices.contains(newIndex) else { return }
         let target = pageList[newIndex]
-        // 閲嶅缓鍒嗛〉鍚?pageIndex 鍙兘宸茬粡鎸囧悜鐩爣椤碉紝浣?chapterIndex 杩樻槸鏃х殑
-        // 锛堜緥濡備粠涓嬩竴椤垫寜鈥滀笂涓€绔犫€濋噸寤哄埌涓婁竴绔犳渶鍚庝竴椤碉級锛岃繖閲屽繀椤讳竴璧锋洿鏂般€?        if newIndex == pageIndex, target.chapterIndex == chapterIndex { return }
+        // 重建分页后 pageIndex 可能已经指向目标页，但 chapterIndex 还是旧的
+        // （例如从下一页按“上一章”重建到上一章最后一页），这里必须一起更新。
+        if newIndex == pageIndex, target.chapterIndex == chapterIndex { return }
         pageIndex = newIndex
         let ref = target
         let previousChapter = chapterIndex
@@ -765,7 +781,8 @@ final class NovelReaderViewModel: ObservableObject {
         }
     }
 
-    /// 鍚庡彴閲嶆帓鍏ㄩ儴宸插姞杞界珷鑺傦紱瀹屾垚鍚庢寜绔犲唴瀛楃鍋忕Щ瀹氫綅褰撳墠椤点€?    func rebuildPagination(
+    /// 后台重排全部已加载章节；完成后按章内字符偏移定位当前页。
+    func rebuildPagination(
         keepChapter: Int,
         keepOffsetFraction: Double
     ) async {
@@ -857,7 +874,7 @@ final class NovelReaderViewModel: ObservableObject {
         progressRelay.chapterIndex = chapterIndex
     }
 
-    // MARK: 璺崇珷 / 杩涘害
+    // MARK: 跳章 / 进度
 
     func jump(to index: Int, percent startPercent: Double = 0) async {
         guard chapters.indices.contains(index) else { return }
@@ -918,7 +935,8 @@ final class NovelReaderViewModel: ObservableObject {
     }
 }
 
-// MARK: - UIKit 缈婚〉鎺у埗鍣?
+// MARK: - UIKit 翻页控制器
+
 private final class NovelPageCanvasView: UIView {
     var attributed: NSAttributedString?
     var range: NSRange = NSRange(location: 0, length: 0)
@@ -1061,8 +1079,9 @@ struct NovelPagedReaderView: UIViewControllerRepresentable {
             {
                 direction = newIndex >= oldIndex ? .forward : .reverse
             }
-            // 棣栨灞曠ず銆佹帓鐗堝弬鏁板彉鍖栨垨绋嬪簭璺抽〉鏃朵笉鍋氬姩鐢伙紱鐐规寜/宸ュ叿鏍忚Е鍙戠殑
-            // 椤靛唴缈婚〉鎵嶄娇鐢ㄥ師鐢熺炕椤靛姩鐢汇€?            let animated = !force && oldID != nil && !revisionChanged
+            // 首次展示、排版参数变化或程序跳页时不做动画；点按/工具栏触发的
+            // 页内翻页才使用原生翻页动画。
+            let animated = !force && oldID != nil && !revisionChanged
             let controller = controller(for: target)
             currentPageID = target
             pvc.setViewControllers(
