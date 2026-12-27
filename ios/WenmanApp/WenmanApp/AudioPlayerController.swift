@@ -138,6 +138,10 @@ final class AudioPlayerController: NSObject, ObservableObject {
         }
         versionCatalog = groups
         refreshCurrentVersions()
+    }
+
+    /// 恢复播放队列专用的完整曲目表（含本地曲目）；曲库异步加载完成后再解析队列 ID。
+    func updatePlaybackResolutionCatalog(_ tracks: [MusicTrack]) {
         resolvePendingPlaybackQueue(using: tracks)
     }
 

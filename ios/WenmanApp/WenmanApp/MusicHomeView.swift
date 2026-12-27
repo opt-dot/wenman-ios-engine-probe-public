@@ -94,6 +94,12 @@ struct MusicHomeView: View {
         MusicVersioning.collapse(player.recentTracks)
     }
 
+    /// 队列恢复用：保留远程曲目与全部本地曲目，避免本地分类播放的队列 ID 被丢掉。
+    private var playbackResolutionTracks: [MusicTrack] {
+        var seen = Set<String>()
+        return (remoteTracks + localTracks).filter { seen.insert($0.id).inserted }
+    }
+
     private var isLoadingTracks: Bool {
         !model.audioTracksLoaded && model.audioTracksError == nil
     }
@@ -144,13 +150,16 @@ struct MusicHomeView: View {
                 await model.loadAudioTracksIfNeeded()
             }
             localStore.loadIfNeeded()
-            player.updateVersionCatalog(allTracks)
+            refreshMusicCatalogs()
         }
         .onChange(of: model.audioTrackList.map(\.trackId)) { _ in
-            player.updateVersionCatalog(allTracks)
+            refreshMusicCatalogs()
         }
         .onChange(of: model.audioAlbumList.map(\.albumId)) { _ in
-            player.updateVersionCatalog(allTracks)
+            refreshMusicCatalogs()
+        }
+        .onChange(of: localStore.tracks.map(\.id)) { _ in
+            refreshMusicCatalogs()
         }
         .fileImporter(
             isPresented: $showImporter,
@@ -177,6 +186,11 @@ struct MusicHomeView: View {
 
     private var libraryLayout: MusicLibraryLayout {
         MusicLibraryLayout(rawValue: layoutRaw) ?? .two
+    }
+
+    private func refreshMusicCatalogs() {
+        player.updateVersionCatalog(allTracks)
+        player.updatePlaybackResolutionCatalog(playbackResolutionTracks)
     }
 
     private func handlePinch(_ magnification: CGFloat) {
