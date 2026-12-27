@@ -394,31 +394,36 @@ struct MusicNowPlayingView: View {
 
     private func artwork(_ track: MusicTrack) -> some View {
         ZStack(alignment: .bottomTrailing) {
-            MusicArtworkView(
-                coverThumb: track.coverThumb,
-                localURL: track.localArtworkURL,
-                title: track.title,
-                maxPixelSize: 1024
-            )
-            .id(track.id)
-            .transition(.opacity.combined(with: .scale(scale: 0.97)))
-            .aspectRatio(1, contentMode: .fit)
-            .frame(maxWidth: 330)
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(Color.white.opacity(0.13), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
-            .matchedGeometryEffect(
-                id: MusicHeroID.nowPlayingArtwork,
-                in: artworkNamespace
-            )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onClose()
-            }
-            .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
+            // 同样用 Color.clear 固定方形布局；图片只填满方框并裁切，
+            // 竖版海报不会把播放页封面撑高。
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .frame(maxWidth: 330)
+                .overlay {
+                    MusicArtworkView(
+                        coverThumb: track.coverThumb,
+                        localURL: track.localArtworkURL,
+                        title: track.title,
+                        maxPixelSize: 1024
+                    )
+                    .id(track.id)
+                    .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(Color.white.opacity(0.13), lineWidth: 1)
+                )
+                .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
+                .matchedGeometryEffect(
+                    id: MusicHeroID.nowPlayingArtwork,
+                    in: artworkNamespace
+                )
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onClose()
+                }
+                .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
 
             artworkActionButtons(track)
                 .padding(.trailing, 12)
