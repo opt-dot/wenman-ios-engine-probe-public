@@ -45,6 +45,9 @@ struct NovelRemoteChapterRef: Decodable, Identifiable, Hashable {
     let hash: String
     let summary: String
     let createdAt: Int64
+    /// v5.1 引擎在最新 manifest 目录里直接带出的章节合成消息号。
+    /// 老频道消息没有这个字段，继续回退到书架列表里的 chapterMessages。
+    let messageId: Int?
 
     init(
         id: String,
@@ -52,7 +55,8 @@ struct NovelRemoteChapterRef: Decodable, Identifiable, Hashable {
         title: String,
         hash: String = "",
         summary: String = "",
-        createdAt: Int64 = 0
+        createdAt: Int64 = 0,
+        messageId: Int? = nil
     ) {
         self.id = id
         self.no = no
@@ -60,6 +64,7 @@ struct NovelRemoteChapterRef: Decodable, Identifiable, Hashable {
         self.hash = hash
         self.summary = summary
         self.createdAt = createdAt
+        self.messageId = messageId
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -69,6 +74,7 @@ struct NovelRemoteChapterRef: Decodable, Identifiable, Hashable {
         case hash
         case summary
         case createdAt
+        case messageId
     }
 
     /// 整个 manifest 不能因为目录里某一章的某个可选字段缺失/类型不对就解不出来。
@@ -80,6 +86,7 @@ struct NovelRemoteChapterRef: Decodable, Identifiable, Hashable {
         hash = (try? container.decode(String.self, forKey: .hash)) ?? ""
         summary = (try? container.decode(String.self, forKey: .summary)) ?? ""
         createdAt = (try? container.decode(Int64.self, forKey: .createdAt)) ?? 0
+        messageId = try? container.decode(Int.self, forKey: .messageId)
     }
 }
 
@@ -426,7 +433,8 @@ enum NovelRemoteManifestParser {
                 title: entry.title,
                 hash: entry.hash,
                 summary: entry.summary,
-                createdAt: entry.createdAt
+                createdAt: entry.createdAt,
+                messageId: entry.messageId
             ))
         }
         chapters.sort { lhs, rhs in
@@ -497,9 +505,10 @@ enum NovelRemotePersistence {
     }
 
     static var shelfListURL: URL {
-        // v5.1：旧 AI 频道缓存与 v5 SQLite 投影的合成消息号不通用；升级后换新文件名
-        // 触发一次重新 list（拿到 v5 项目/章节），旧缓存保留不删。
-        rootDirectory.appendingPathComponent("shelf-list.v2.json")
+        // v5.1.1：项目/章节合成消息号改为稳定 key（不再带 updated_at），
+        // 换文件名强制重新 list 一次，避免旧缓存里的旧合成号继续触发
+        // “找不到 v5.1 AI 内容”。
+        rootDirectory.appendingPathComponent("shelf-list.v3.json")
     }
 }
 
@@ -543,7 +552,10 @@ actor NovelRemoteCache {
     }
 
     func messageText(messageId: Int, forceRefresh: Bool = false) async -> Result<String, TelegramEngineError> {
-        if !forceRefresh {
+        // v5.1 合成消息号（负数）直接查本地 SQLite 投影。不要用旧磁盘缓存：
+        // 章节正文/目录的同号内容会随同步更新，缓存会在升级后留下旧正文。
+        let bypassCache = messageId < 0
+        if !forceRefresh && !bypassCache {
             if let memory = memoryMessages[messageId] { return .success(memory) }
             if let disk = readMessage(messageId) {
                 rememberMessage(disk, id: messageId)
@@ -1897,14 +1909,14 @@ struct NovelRemoteReaderView: View {
         loadError = nil
         loaded = nil
 
-        guard let message = chapterMessages[chapter.id] else {
+        guard let resolvedMessageId = chapter.messageId ?? chapterMessages[chapter.id]?.messageId else {
             isLoading = false
             loadError = "频道里没有这一章的正文，请返回书架下拉刷新后再试。"
             return
         }
 
         let result = await NovelRemoteCache.shared.messageText(
-            messageId: message.messageId,
+            messageId: resolvedMessageId,
             forceRefresh: forceRefresh
         )
         guard !Task.isCancelled else { return }
