@@ -181,6 +181,13 @@ struct MusicNowPlayingView: View {
     @State private var showLyrics = false
     @State private var appeared = false
     @State private var dragOffset: CGFloat = 0
+    /// 跟手位移放在 GestureState：手势被 ScrollView/系统取消时 SwiftUI 会自动归零，
+    /// 不会像 @State 那样把播放页卡在半空。
+    @GestureState private var liveDragOffset: CGFloat = 0
+
+    private var pullOffset: CGFloat {
+        max(dragOffset, liveDragOffset)
+    }
 
     var body: some View {
         ZStack {
@@ -246,7 +253,7 @@ struct MusicNowPlayingView: View {
                 }
                 // 拖封面下移时立刻锁住 ScrollView；否则 ScrollView 会抢走竖直手势，
                 // DragGesture 被取消后 onEnded 不触发，dragOffset 卡在半空。
-                .scrollDisabled(dragOffset > 0)
+                .scrollDisabled(pullOffset > 0)
             } else {
                 VStack(spacing: 12) {
                     topBar
@@ -259,9 +266,9 @@ struct MusicNowPlayingView: View {
                 .padding(.horizontal, 20)
             }
         }
-        .offset(y: dragOffset)
+        .offset(y: pullOffset)
         .scaleEffect(
-            reduceMotion ? 1 : 1 - min(max(dragOffset, 0) / 1200, 0.06),
+            reduceMotion ? 1 : 1 - min(max(pullOffset, 0) / 1200, 0.06),
             anchor: .top
         )
         .preferredColorScheme(.dark)
@@ -291,18 +298,15 @@ struct MusicNowPlayingView: View {
 
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 18, coordinateSpace: .global)
-            .onChanged { value in
-                guard value.translation.height > 0 else {
-                    if dragOffset != 0 {
-                        dragOffset = 0
-                    }
-                    return
-                }
-                dragOffset = value.translation.height
+            .updating($liveDragOffset) { value, state, _ in
+                guard value.translation.height > 0 else { return }
+                state = value.translation.height
             }
             .onEnded { value in
-                let shouldClose = value.translation.height > 100
+                let offset = max(0, value.translation.height)
+                let shouldClose = offset > 100
                     || value.predictedEndTranslation.height > 220
+                dragOffset = offset
                 if shouldClose {
                     onClose()
                 } else {
