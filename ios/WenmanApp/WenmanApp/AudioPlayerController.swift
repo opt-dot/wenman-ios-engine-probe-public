@@ -11,6 +11,18 @@ final class AudioPlaybackProgress: ObservableObject {
     @Published var isBuffering = false
 }
 
+private struct PersistedPlaybackContext: Codable {
+    let current: MusicTrack
+    let queue: [MusicTrack]
+    let queueIndex: Int
+    let originalQueue: [MusicTrack]
+}
+
+private enum AudioPlaybackStorage {
+    static let contextKey = "wenman.audio.playbackContext.v1"
+    static let legacyPositionsKey = "wenman.audio.positions.v1"
+}
+
 @MainActor
 final class AudioPlayerController: NSObject, ObservableObject {
     static let shared = AudioPlayerController()
@@ -47,6 +59,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     private let player = AVPlayer()
     private var originalQueue: [MusicTrack] = []
+    private var isRestoringContext = false
     private var sourceTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var sourceToken = UUID()
@@ -61,10 +74,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
     private var hasStartedCurrentItem = false
     private var pendingSeekPosition: Double = 0
     private var audioStreamGeneration: UInt64 = 0
-    private var positions: [String: Double] = [:]
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var nowPlayingArtworkKey: String?
-    private var lastPositionSaveTime: TimeInterval = 0
     private var lastNowPlayingUpdate: TimeInterval = 0
     private var wasPlayingBeforeInterruption = false
     private var commandTokens: [Any] = []
@@ -99,6 +110,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
             if !isPlaying {
                 resume()
             }
+            persistPlaybackContext()
             return
         }
         startCurrentTrack()
@@ -129,8 +141,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
     func switchVersion(to track: MusicTrack) {
         guard let old = current, old.id != track.id else { return }
         let position = currentTime
-        saveCurrentPosition()
-        positions[track.id] = position
         if queue.indices.contains(queueIndex) {
             queue[queueIndex] = track
         }
@@ -139,7 +149,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         } else if originalQueue.isEmpty {
             originalQueue = [track]
         }
-        startCurrentTrack()
+        startCurrentTrack(startAt: position)
     }
 
     private func refreshCurrentVersions() {
@@ -183,7 +193,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
-        saveCurrentPosition()
     }
 
     func resume() {
@@ -237,7 +246,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
             toleranceBefore: .zero,
             toleranceAfter: .zero
         )
-        saveCurrentPosition()
         updateNowPlayingInfo(force: true)
     }
 
@@ -253,6 +261,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
             queue = originalQueue
             queueIndex = originalQueue.firstIndex(where: { $0.id == current.id }) ?? 0
         }
+        persistPlaybackContext()
     }
 
     func cycleRepeatMode() {
@@ -265,7 +274,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     func stop() {
-        saveCurrentPosition()
         player.pause()
         player.replaceCurrentItem(with: nil)
         sourceTask?.cancel()
@@ -288,19 +296,20 @@ final class AudioPlayerController: NSObject, ObservableObject {
         nowPlayingArtworkKey = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         let request: [String: Any] = ["action": "audio_stream_close"]
+        persistPlaybackContext()
         Task {
             _ = await TelegramEngineClient.call(request, as: [String: Bool].self)
         }
     }
 
     func persistCurrentPosition() {
-        saveCurrentPosition()
+        persistPlaybackContext()
     }
 
     func retryCurrentTrack() {
         guard current != nil else { return }
         errorText = nil
-        startCurrentTrack()
+        startCurrentTrack(startAt: currentTime)
     }
 
     func isCurrent(_ track: MusicTrack) -> Bool {
@@ -309,17 +318,16 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     // MARK: - Playback plumbing
 
-    private func startCurrentTrack() {
+    private func startCurrentTrack(startAt: Double = 0) {
         guard queue.indices.contains(queueIndex) else { return }
-        saveCurrentPosition()
         let track = queue[queueIndex]
         current = track
         refreshCurrentVersions()
         duration = max(track.durationSecs, 0)
-        let saved = positions[track.id] ?? 0
-        let resumeAt = saved > 1 && (duration <= 0 || saved < duration - 2) ? saved : 0
-        currentTime = resumeAt
-        pendingSeekPosition = resumeAt
+        persistPlaybackContext()
+        let startPosition = max(0, startAt)
+        currentTime = startPosition
+        pendingSeekPosition = startPosition
         lyricsText = nil
         errorText = nil
         isPlaying = false
@@ -487,10 +495,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
         if automatic {
             isPlaying = false
             currentTime = duration
-            if let current {
-                positions.removeValue(forKey: current.id)
-                savePositions()
-            }
             updateNowPlayingInfo(force: true)
         }
     }
@@ -572,10 +576,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
             }
         }
         let now = ProcessInfo.processInfo.systemUptime
-        if isPlaying, now - lastPositionSaveTime >= 5 {
-            lastPositionSaveTime = now
-            saveCurrentPosition()
-        }
         if now - lastNowPlayingUpdate >= 0.8 {
             lastNowPlayingUpdate = now
             updateNowPlayingInfo()
@@ -659,11 +659,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     private func loadPersistedState() {
-        if let data = UserDefaults.standard.dictionary(
-            forKey: "wenman.audio.positions.v1"
-        ) as? [String: Double] {
-            positions = data
-        }
+        // 1.0 的逐曲续播位置是旧行为：升级后不再读取，顺手清掉旧数据。
+        UserDefaults.standard.removeObject(forKey: AudioPlaybackStorage.legacyPositionsKey)
         if let raw = UserDefaults.standard.string(forKey: "wenman.audio.repeat.v1"),
             let value = AudioRepeatMode(rawValue: raw)
         {
@@ -675,6 +672,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         {
             recentTracks = tracks
         }
+        restorePlaybackContext()
+        persistPlaybackContext()
     }
 
     private func savePreferences() {
@@ -682,18 +681,62 @@ final class AudioPlayerController: NSObject, ObservableObject {
         UserDefaults.standard.set(isShuffle, forKey: "wenman.audio.shuffle.v1")
     }
 
-    private func saveCurrentPosition() {
-        guard let current else { return }
-        if currentTime > 1, duration <= 0 || currentTime < duration - 2 {
-            positions[current.id] = currentTime
-        } else if currentTime <= 1 || (duration > 0 && currentTime >= duration - 2) {
-            positions.removeValue(forKey: current.id)
+    /// 冷启动后恢复上次的曲目、专辑/队列上下文；不恢复播放秒数。
+    private func restorePlaybackContext() {
+        isRestoringContext = true
+        defer { isRestoringContext = false }
+
+        if let data = UserDefaults.standard.data(forKey: AudioPlaybackStorage.contextKey),
+            let context = try? JSONDecoder().decode(PersistedPlaybackContext.self, from: data)
+        {
+            var restoredQueue = context.queue
+            if restoredQueue.isEmpty {
+                restoredQueue = [context.current]
+            } else if !restoredQueue.contains(where: { $0.id == context.current.id }) {
+                restoredQueue.insert(context.current, at: 0)
+            }
+            let restoredIndex =
+                restoredQueue.firstIndex(where: { $0.id == context.current.id }) ?? 0
+            queue = restoredQueue
+            originalQueue = context.originalQueue.isEmpty ? restoredQueue : context.originalQueue
+            queueIndex = restoredIndex
+            current = context.current
+            duration = max(context.current.durationSecs, 0)
+            currentTime = 0
+            pendingSeekPosition = 0
+            refreshCurrentVersions()
+            return
         }
-        savePositions()
+
+        // 旧版本只保存了最近播放：升级后的第一次启动用最近第一首兜底。
+        if let last = recentTracks.first {
+            queue = [last]
+            originalQueue = [last]
+            queueIndex = 0
+            current = last
+            duration = max(last.durationSecs, 0)
+            currentTime = 0
+            pendingSeekPosition = 0
+            refreshCurrentVersions()
+        }
     }
 
-    private func savePositions() {
-        UserDefaults.standard.set(positions, forKey: "wenman.audio.positions.v1")
+    /// 保存上次曲目和专辑/队列上下文；位置只保留在当前会话内，不跨启动保存。
+    private func persistPlaybackContext() {
+        guard !isRestoringContext else { return }
+        guard let current else {
+            UserDefaults.standard.removeObject(forKey: AudioPlaybackStorage.contextKey)
+            return
+        }
+        let context = PersistedPlaybackContext(
+            current: current,
+            queue: queue,
+            queueIndex: queueIndex,
+            originalQueue: originalQueue
+        )
+        if let data = try? JSONEncoder().encode(context) {
+            UserDefaults.standard.set(data, forKey: AudioPlaybackStorage.contextKey)
+        }
     }
 
     private func configureAudioSession() {
