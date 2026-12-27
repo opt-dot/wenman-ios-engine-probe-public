@@ -736,10 +736,21 @@ pub fn sync_from_store<T: Transport>(
                 continue;
             }
             if chapter_updated_at(&chapter) <= 0 {
+                // 旧客户端/旧数据可能只带 createdAt。绝不能各设备各自用
+                // 本地 now 补成不同时间——这会让章节实体在设备间反复
+                // 冲突，也会让 iOS 按时间派生的合成消息号来回变化。
+                let created_at = crate::ai::value_i64(&chapter, "createdAt");
+                let fallback = if created_at > 0 {
+                    created_at
+                } else if remote_project_updated > 0 {
+                    remote_project_updated
+                } else {
+                    now
+                };
                 if let Some(object) = chapter.as_object_mut() {
                     object.insert(
                         "updatedAt".to_string(),
-                        json!(remote_project_updated.max(now)),
+                        json!(fallback),
                     );
                 }
             }
