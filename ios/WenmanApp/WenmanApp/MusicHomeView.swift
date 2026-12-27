@@ -397,13 +397,7 @@ struct MusicHomeView: View {
         case .albums:
             albumsContent(width: width)
         case .artists:
-            groupListContent(
-                dimension: .artists,
-                title: category.title,
-                style: .circle,
-                thumbSize: 64,
-                width: width
-            )
+            artistsContent(width: width)
         case .albumArtists:
             albumArtistsContent(width: width)
         case .genres:
@@ -488,6 +482,42 @@ struct MusicHomeView: View {
                 ForEach(model.audioAlbumList) { album in
                     if selectedAlbum?.albumId != album.albumId {
                         albumGridCell(album)
+                    }
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func artistsContent(width: CGFloat) -> some View {
+        let groups = makeMusicGroups(tracks: displayTracks, dimension: .artists)
+        if groups.isEmpty {
+            if isLoadingTracks && displayTracks.isEmpty {
+                loadingView
+            } else if let error = model.audioTracksError {
+                errorText(error)
+            } else {
+                libraryEmpty("还没有可用的艺术家。")
+            }
+        } else if libraryLayout.isList {
+            groupListContent(
+                dimension: .artists,
+                title: "艺术家",
+                style: .circle,
+                thumbSize: 56,
+                width: width
+            )
+        } else {
+            LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
+                ForEach(groups) { group in
+                    PowerampCircleGridCell(
+                        title: group.title,
+                        coverThumb: group.coverThumb,
+                        localURL: group.localArtworkURL,
+                        identifier: "powerampGroup-\(group.id)"
+                    ) {
+                        selectedGroup = group
                     }
                 }
             }
@@ -1062,6 +1092,7 @@ struct MusicAlbumDetailView: View {
         .statusBar(hidden: true)
         .persistentSystemOverlays(.hidden)
         .preferredColorScheme(.dark)
+        .ignoresSafeArea(.container, edges: .bottom)
         .task(id: album.albumId) {
             await loadDetail()
         }

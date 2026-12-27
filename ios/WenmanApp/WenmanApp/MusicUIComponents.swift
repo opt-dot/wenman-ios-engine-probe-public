@@ -306,7 +306,11 @@ final class MusicArtworkLoader {
     }
 
     private func makeBlurredBackdrop(from image: UIImage) -> UIImage? {
-        let targetSize = CGSize(width: 160, height: 320)
+        // 与播放页现行视觉一致：先等比铺满，再放大 1.3 倍、做 58pt 的模糊。
+        // 这里在 160×346 的小图上预渲染等价的模糊，显示时再放大到全屏，
+        // 避免 SwiftUI 在每一帧对全屏大图做实时高斯模糊。
+        let targetSize = CGSize(width: 160, height: 346)
+        let visualScale: CGFloat = 1.3
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
@@ -315,7 +319,7 @@ final class MusicArtworkLoader {
             let scale = max(
                 targetSize.width / image.size.width,
                 targetSize.height / image.size.height
-            )
+            ) * visualScale
             let drawSize = CGSize(
                 width: image.size.width * scale,
                 height: image.size.height * scale
@@ -333,7 +337,7 @@ final class MusicArtworkLoader {
         }
         let extent = input.extent
         blur.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
-        blur.setValue(24.0, forKey: kCIInputRadiusKey)
+        blur.setValue(32.0, forKey: kCIInputRadiusKey)
         guard let output = blur.outputImage?.cropped(to: extent),
             let cgImage = ciContext.createCGImage(output, from: extent)
         else {

@@ -179,6 +179,7 @@ struct MusicSpaceView: View {
 
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.container, edges: .bottom)
 
             if let album = selectedAlbum {
                 MusicAlbumDetailView(
