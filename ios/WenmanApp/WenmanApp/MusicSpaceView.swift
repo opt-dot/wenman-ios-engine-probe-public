@@ -286,7 +286,7 @@ struct MusicSpaceView: View {
                     }
                 },
                 trackHeroNamespace: nowPlayingNamespace,
-                heroHiddenTrackID: heroHiddenTrackID,
+                heroHiddenTrackID: showNowPlaying ? heroHiddenTrackID : nil,
                 onPlayFromCover: { track, queue in
                     openNowPlayingFromCover(track: track, queue: queue)
                 }
@@ -302,7 +302,7 @@ struct MusicSpaceView: View {
                 searchMode: true,
                 autoLoadAudio: false,
                 trackHeroNamespace: nowPlayingNamespace,
-                heroHiddenTrackID: heroHiddenTrackID,
+                heroHiddenTrackID: showNowPlaying ? heroHiddenTrackID : nil,
                 onPlayFromCover: { track, queue in
                     openNowPlayingFromCover(track: track, queue: queue)
                 }

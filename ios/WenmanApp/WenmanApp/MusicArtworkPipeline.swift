@@ -683,8 +683,8 @@ private extension MusicArtworkPriority {
     var taskPriority: TaskPriority {
         switch self {
         case .high: return .userInitiated
-        case .normal: return .default
-        case .low: return .utility
+        case .normal: return .utility
+        case .low: return .background
         }
     }
 }
