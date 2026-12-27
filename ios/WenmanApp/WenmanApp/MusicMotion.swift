@@ -4,6 +4,11 @@ enum MusicMotion {
     static let quick = Animation.easeInOut(duration: 0.18)
     static let standard = Animation.easeInOut(duration: 0.24)
     static let lyrics = Animation.easeInOut(duration: 0.3)
+    static let lyricsSpring = Animation.spring(
+        response: 0.52,
+        dampingFraction: 0.78,
+        blendDuration: 0.16
+    )
     static let press = Animation.spring(response: 0.28, dampingFraction: 0.72)
     static let spring = Animation.spring(response: 0.42, dampingFraction: 0.84)
     static let gentleSpring = Animation.spring(response: 0.5, dampingFraction: 0.88)

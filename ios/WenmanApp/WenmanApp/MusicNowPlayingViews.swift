@@ -90,14 +90,66 @@ struct MiniPlayerBar: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(Color.white.opacity(0.14), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.35), radius: 12, y: 5)
             .accessibilityIdentifier("miniPlayer")
         }
+    }
+}
+
+/// 一体化底部胶囊的粗进度分界线：拖动和点击后段都可 seek。
+struct MusicDockProgressBar: View {
+    @ObservedObject var player: AudioPlayerController
+    @ObservedObject var progress: AudioPlaybackProgress
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dragFraction: Double?
+
+    var body: some View {
+        GeometryReader { geometry in
+            let width = max(geometry.size.width, 1)
+            let duration = max(progress.duration, player.current?.durationSecs ?? 0)
+            let current = dragFraction.map { $0 * duration } ?? progress.currentTime
+            let fraction = duration > 0 ? min(max(current / duration, 0), 1) : 0
+            let fillWidth = max(6, width * fraction)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color.white.opacity(0.16))
+                Capsule()
+                    .fill(Color.white.opacity(0.88))
+                    .frame(width: fillWidth)
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: 7, height: 7)
+                    .offset(x: max(0, fillWidth - 3.5))
+            }
+            .frame(height: 7)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard duration > 0 else { return }
+                        dragFraction = min(max(value.location.x / width, 0), 1)
+                    }
+                    .onEnded { value in
+                        guard duration > 0 else {
+                            dragFraction = nil
+                            return
+                        }
+                        let target = min(max(value.location.x / width, 0), 1) * duration
+                        dragFraction = nil
+                        withAnimation(reduceMotion ? nil : MusicMotion.quick) {
+                            player.seek(to: target)
+                        }
+                    }
+            )
+        }
+        .frame(height: 18)
+        .padding(.horizontal, 10)
+        .accessibilityElement()
+        .accessibilityLabel("播放进度")
+        .accessibilityValue(
+            "\(MusicFormat.duration(progress.currentTime)) / \(MusicFormat.duration(max(progress.duration, player.current?.durationSecs ?? 0)))"
+        )
     }
 }
 
@@ -105,6 +157,7 @@ struct MusicNowPlayingView: View {
     @ObservedObject var player: AudioPlayerController
     @ObservedObject var progress: AudioPlaybackProgress
     let artworkNamespace: Namespace.ID
+    let bottomInset: CGFloat
     let onClose: () -> Void
     @StateObject private var localStore = LocalAudioStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -125,7 +178,13 @@ struct MusicNowPlayingView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         topBar
+                            .highPriorityGesture(dragGesture)
                         artwork(track)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                onClose()
+                            }
+                            .highPriorityGesture(dragGesture)
                         titleBlock(track)
                             .opacity(appeared ? 1 : 0)
                             .offset(y: appeared ? 0 : 8)
@@ -175,9 +234,8 @@ struct MusicNowPlayingView: View {
                     }
                     .padding(.horizontal, 24)
                     .padding(.top, 4)
-                    .padding(.bottom, 36)
+                    .padding(.bottom, 36 + bottomInset)
                 }
-                .scrollDisabled(dragOffset > 0)
             } else {
                 VStack(spacing: 12) {
                     topBar
@@ -195,7 +253,6 @@ struct MusicNowPlayingView: View {
             reduceMotion ? 1 : 1 - min(max(dragOffset, 0) / 1200, 0.06),
             anchor: .top
         )
-        .simultaneousGesture(dragGesture)
         .preferredColorScheme(.dark)
         .statusBar(hidden: true)
         .sheet(isPresented: $showQueue) {
@@ -216,6 +273,9 @@ struct MusicNowPlayingView: View {
                 }
             }
         }
+        .onDisappear {
+            dragOffset = 0
+        }
     }
 
     private var dragGesture: some Gesture {
@@ -230,8 +290,8 @@ struct MusicNowPlayingView: View {
                 dragOffset = value.translation.height
             }
             .onEnded { value in
-                let shouldClose = value.translation.height > 120
-                    || value.predictedEndTranslation.height > 260
+                let shouldClose = value.translation.height > 100
+                    || value.predictedEndTranslation.height > 220
                 if shouldClose {
                     onClose()
                 } else {
@@ -749,12 +809,12 @@ struct MusicLyricsView: View {
                 } else if timed {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 16) {
+                            LazyVStack(alignment: .leading, spacing: 18) {
                                 ForEach(lines) { line in
                                     Text(line.text)
                                         .font(.system(
-                                            size: line.id == activeLineID ? 18 : 15,
-                                            weight: line.id == activeLineID ? .semibold : .regular
+                                            size: line.id == activeLineID ? 22 : 17,
+                                            weight: line.id == activeLineID ? .heavy : .semibold
                                         ))
                                         .foregroundStyle(
                                             line.id == activeLineID
@@ -768,7 +828,10 @@ struct MusicLyricsView: View {
                             }
                             .padding(.horizontal, 24)
                             .padding(.vertical, 30)
-                            .animation(reduceMotion ? nil : MusicMotion.lyrics, value: activeLineID)
+                            .animation(
+                                reduceMotion ? nil : MusicMotion.lyricsSpring,
+                                value: activeLineID
+                            )
                         }
                         .onAppear {
                             if let activeLineID {
@@ -777,7 +840,7 @@ struct MusicLyricsView: View {
                         }
                         .onChange(of: activeLineID) { newValue in
                             guard let newValue else { return }
-                            withAnimation(reduceMotion ? nil : MusicMotion.lyrics) {
+                            withAnimation(reduceMotion ? nil : MusicMotion.lyricsSpring) {
                                 proxy.scrollTo(newValue, anchor: .center)
                             }
                         }
@@ -787,7 +850,7 @@ struct MusicLyricsView: View {
                         VStack(spacing: 10) {
                             ForEach(lines) { line in
                                 Text(line.text)
-                                    .font(.system(size: 15))
+                                    .font(.system(size: 17, weight: .semibold))
                                     .foregroundStyle(.white.opacity(0.8))
                                     .frame(maxWidth: .infinity, alignment: .center)
                                     .multilineTextAlignment(.center)

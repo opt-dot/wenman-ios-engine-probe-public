@@ -111,6 +111,57 @@ struct MusicSpaceBackdrop: View {
     }
 }
 
+private struct MusicDockHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+/// 迷你播放器 + 播放进度条 + 音乐 tab 栏的统一悬浮胶囊。
+struct MusicSpaceDock: View {
+    @ObservedObject var player: AudioPlayerController
+    @ObservedObject var progress: AudioPlaybackProgress
+    let artworkNamespace: Namespace.ID
+    @Binding var selectedTab: MusicSpaceTab
+    let showsMiniPlayer: Bool
+    let onOpenNowPlaying: () -> Void
+    let onExit: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if showsMiniPlayer, player.current != nil {
+                MiniPlayerBar(
+                    player: player,
+                    progress: progress,
+                    artworkNamespace: artworkNamespace,
+                    onOpen: onOpenNowPlaying
+                )
+                .transition(.opacity)
+
+                MusicDockProgressBar(player: player, progress: progress)
+                    .transition(.opacity)
+            }
+
+            MusicSpaceTabBar(selectedTab: $selectedTab, onExit: onExit)
+        }
+        .background(
+            .ultraThinMaterial,
+            in: RoundedRectangle(cornerRadius: 28, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .stroke(Color.white.opacity(0.16), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+        .shadow(color: Color.black.opacity(0.45), radius: 18, y: 10)
+        .animation(reduceMotion ? nil : MusicMotion.spring, value: showsMiniPlayer)
+        .accessibilityIdentifier("musicSpaceDock")
+    }
+}
+
 struct MusicSpaceView: View {
     @ObservedObject var model: OnboardingModel
     @ObservedObject var player: AudioPlayerController
@@ -120,37 +171,17 @@ struct MusicSpaceView: View {
     @State private var selectedTab: MusicSpaceTab = .library
     @State private var selectedAlbum: OnboardingAudioAlbum?
     @State private var showNowPlaying = false
+    @State private var dockHeight: CGFloat = 0
     @Namespace private var nowPlayingNamespace
     @Namespace private var libraryAlbumNamespace
     @Namespace private var searchAlbumNamespace
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            Color.black.ignoresSafeArea()
+            MusicSpaceAmbientBackground(track: player.current)
 
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.bottom, player.current != nil && !showNowPlaying ? 64 : 0)
-
-            VStack(spacing: 8) {
-                if player.current != nil && !showNowPlaying {
-                    MiniPlayerBar(
-                        player: player,
-                        progress: player.progress,
-                        artworkNamespace: nowPlayingNamespace
-                    ) {
-                        openNowPlaying()
-                    }
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-                MusicSpaceTabBar(selectedTab: $selectedTab) {
-                    onExit()
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.bottom, 10)
-            .ignoresSafeArea(.keyboard, edges: .bottom)
-            .animation(reduceMotion ? nil : MusicMotion.spring, value: player.current != nil)
 
             if let album = selectedAlbum {
                 MusicAlbumDetailView(
@@ -171,15 +202,37 @@ struct MusicSpaceView: View {
                 MusicNowPlayingView(
                     player: player,
                     progress: player.progress,
-                    artworkNamespace: nowPlayingNamespace
+                    artworkNamespace: nowPlayingNamespace,
+                    bottomInset: dockHeight
                 ) {
                     closeNowPlaying()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .zIndex(30)
             }
+
+            MusicSpaceDock(
+                player: player,
+                progress: player.progress,
+                artworkNamespace: nowPlayingNamespace,
+                selectedTab: selectedTabBinding,
+                showsMiniPlayer: player.current != nil && !showNowPlaying,
+                onOpenNowPlaying: openNowPlaying,
+                onExit: exitMusicSpace
+            )
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .preference(key: MusicDockHeightKey.self, value: proxy.size.height)
+                }
+            )
+            .ignoresSafeArea(.keyboard, edges: .bottom)
+            .zIndex(40)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selectedTab)
+        .onPreferenceChange(MusicDockHeightKey.self) { dockHeight = $0 }
         .task {
             await model.ensureMusicSpaceAudioReady()
             LocalAudioStore.shared.loadIfNeeded()
@@ -237,10 +290,65 @@ struct MusicSpaceView: View {
         }
     }
 
+    private var selectedTabBinding: Binding<MusicSpaceTab> {
+        Binding(
+            get: { selectedTab },
+            set: { tab in
+                if showNowPlaying {
+                    withAnimation(reduceMotion ? nil : MusicMotion.spring) {
+                        showNowPlaying = false
+                        selectedTab = tab
+                    }
+                    selectedAlbum = nil
+                } else {
+                    withAnimation(reduceMotion ? nil : MusicMotion.quick) {
+                        selectedTab = tab
+                    }
+                    selectedAlbum = nil
+                }
+            }
+        )
+    }
+
+    private func exitMusicSpace() {
+        if showNowPlaying {
+            withAnimation(reduceMotion ? nil : MusicMotion.spring) {
+                showNowPlaying = false
+            }
+        }
+        onExit()
+    }
+
     private func closeAlbum() {
         withAnimation(reduceMotion ? nil : MusicMotion.spring) {
             selectedAlbum = nil
         }
+    }
+}
+
+/// 音乐库/列表页的全屏底色：从当前曲目的环境色延伸出来，替代纯黑底栏。
+struct MusicSpaceAmbientBackground: View {
+    let track: MusicTrack?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let ambient = MusicColor.ambient(hex: track?.ambientColor)
+        ZStack {
+            Color.black
+            LinearGradient(
+                colors: [
+                    ambient.opacity(0.46),
+                    ambient.opacity(0.22),
+                    ambient.opacity(0.08),
+                    Color.black.opacity(0.94),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            Color.black.opacity(0.12)
+        }
+        .ignoresSafeArea()
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: track?.id)
     }
 }
 
@@ -257,15 +365,6 @@ struct MusicSpaceTabBar: View {
             tabButton(.menu)
         }
         .padding(8)
-        .background(
-            .ultraThinMaterial,
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(Color.white.opacity(0.16), lineWidth: 1)
-        )
-        .shadow(color: Color.black.opacity(0.45), radius: 18, y: 10)
     }
 
     private func tabButton(_ tab: MusicSpaceTab) -> some View {
