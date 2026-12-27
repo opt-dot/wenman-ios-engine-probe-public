@@ -334,28 +334,16 @@ enum NovelReaderTypography {
         options: Options
     ) -> NSAttributedString {
         let result = NSMutableAttributedString()
+        // 段落样式挂在段末换行符上，所以换行必须和正文放在同一份属性串里，
+        // 否则行距/段距会被无属性的 "\n" 覆盖。
         let heading = paragraphAttributedString(
-            chapter.heading,
+            chapter.heading + "\n",
             options: options,
             bold: true,
             sizeDelta: 8,
-            paragraphSpacing: 16
+            paragraphSpacing: 20
         )
         result.append(heading)
-        result.append(
-            NSAttributedString(
-                string: "\n",
-                attributes: [
-                    .font: nsFont(latin: false, options: options, bold: false),
-                    .paragraphStyle: {
-                        let style = NSMutableParagraphStyle()
-                        style.lineSpacing = CGFloat(max(options.lineSpacing, 0))
-                        style.paragraphSpacing = 6
-                        return style
-                    }(),
-                ]
-            )
-        )
         if chapter.paragraphs.isEmpty {
             result.append(
                 paragraphAttributedString(
@@ -366,16 +354,14 @@ enum NovelReaderTypography {
             return result
         }
         for (index, paragraph) in chapter.paragraphs.enumerated() {
+            let suffix = index < chapter.paragraphs.count - 1 ? "\n" : ""
             result.append(
                 paragraphAttributedString(
-                    paragraph,
+                    paragraph + suffix,
                     options: options,
                     paragraphSpacing: options.lineSpacing + 10
                 )
             )
-            if index < chapter.paragraphs.count - 1 {
-                result.append(NSAttributedString(string: "\n"))
-            }
         }
         return result
     }
@@ -412,9 +398,10 @@ enum NovelReaderPagination {
                 nil
             )
             let visible = CTFrameGetVisibleStringRange(frame)
-            guard visible.length > 0, visible.location == location else { break }
-            pages.append(NSRange(location: visible.location, length: visible.length))
-            let next = visible.location + visible.length
+            guard visible.length > 0 else { break }
+            let start = max(visible.location, location)
+            pages.append(NSRange(location: start, length: visible.length))
+            let next = start + visible.length
             guard next > location else { break }
             location = next
         }
@@ -715,9 +702,13 @@ final class NovelReaderViewModel: ObservableObject {
     }
 
     func setPageIndexFromReader(_ newIndex: Int) {
-        guard pageList.indices.contains(newIndex), newIndex != pageIndex else { return }
+        guard pageList.indices.contains(newIndex) else { return }
+        let target = pageList[newIndex]
+        // 重建分页后 pageIndex 可能已经指向目标页，但 chapterIndex 还是旧的
+        // （例如从下一页按“上一章”重建到上一章最后一页），这里必须一起更新。
+        if newIndex == pageIndex, target.chapterIndex == chapterIndex { return }
         pageIndex = newIndex
-        let ref = pageList[newIndex]
+        let ref = target
         let previousChapter = chapterIndex
         chapterIndex = ref.chapterIndex
         if let length = characterCounts[ref.chapterIndex], length > 0 {

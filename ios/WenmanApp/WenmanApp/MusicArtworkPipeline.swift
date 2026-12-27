@@ -97,7 +97,7 @@ final class MusicArtworkLoader {
 
     /// 内容 hash：coverThumb 按完整字符串，本地文件按路径 + 大小 + 修改时间。
     /// 封面被替换时（哪怕文件路径不变）hash 也会变化，旧变体自然失效。
-    private func sourceID(coverThumb: String?, localURL: URL?) -> String? {
+    private func sourceIdentity(coverThumb: String?, localURL: URL?) -> String? {
         let input: String
         if let coverThumb, !coverThumb.isEmpty {
             input = "data:" + coverThumb
@@ -285,7 +285,7 @@ final class MusicArtworkLoader {
 
     /// 新导入或下载的封面立即生成全部档位；本地文件路径和 coverThumb 都支持。
     func prepareAllVariants(coverThumb: String?, localURL: URL?) async {
-        guard let sourceID = sourceID(coverThumb: coverThumb, localURL: localURL) else { return }
+        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else { return }
         let buckets = Self.variantPixels
         let directory = variantDirectory(sourceID: sourceID)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -368,7 +368,7 @@ final class MusicArtworkLoader {
             await self.pruneDiskCacheIfNeeded()
             for source in pending {
                 if Task.isCancelled { break }
-                guard let sourceID = self.sourceID(coverThumb: source.0, localURL: source.1) else {
+                guard let sourceID = self.sourceIdentity(coverThumb: source.0, localURL: source.1) else {
                     continue
                 }
                 for bucket in [256, 384, 512] {
@@ -400,7 +400,7 @@ final class MusicArtworkLoader {
 
     /// 删除本地曲目/换封面时调用（在删除原文件之前调用，才能算出旧 hash）。
     func invalidate(localURL: URL, coverThumb: String? = nil) {
-        guard let sourceID = sourceID(coverThumb: coverThumb, localURL: localURL) else { return }
+        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else { return }
         try? FileManager.default.removeItem(at: variantDirectory(sourceID: sourceID))
         if let base = displayBaseKey(coverThumb: coverThumb, localURL: localURL) {
             for bucket in Self.variantPixels {
@@ -413,7 +413,7 @@ final class MusicArtworkLoader {
     func invalidate(coverThumb: String?) {
         guard let coverThumb, !coverThumb.isEmpty,
             let base = displayBaseKey(coverThumb: coverThumb, localURL: nil),
-            let sourceID = sourceID(coverThumb: coverThumb, localURL: nil)
+            let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: nil)
         else { return }
         try? FileManager.default.removeItem(at: variantDirectory(sourceID: sourceID))
         for bucket in Self.variantPixels {
@@ -504,7 +504,7 @@ final class MusicArtworkLoader {
         bucket: Int,
         priority: MusicArtworkPriority
     ) async -> UIImage? {
-        guard let sourceID = sourceID(coverThumb: coverThumb, localURL: localURL) else {
+        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
         let diskURL = variantURL(sourceID: sourceID, bucket: bucket)
@@ -550,7 +550,7 @@ final class MusicArtworkLoader {
         base: String,
         priority: MusicArtworkPriority
     ) async -> UIImage? {
-        guard let sourceID = sourceID(coverThumb: coverThumb, localURL: localURL) else {
+        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
         let diskURL = backdropURL(sourceID: sourceID)
