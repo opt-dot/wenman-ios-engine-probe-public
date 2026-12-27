@@ -1108,11 +1108,11 @@ struct NovelPagedReaderView: UIViewControllerRepresentable {
             _ pageViewController: UIPageViewController,
             viewControllerBefore viewController: UIViewController
         ) -> UIViewController? {
-            guard let pageController = viewController as? NovelPageViewController,
-                let page = pageController.page,
-                let index = pages.firstIndex(of: page),
-                index > 0
-            else { return nil }
+            guard let pageController = viewController as? NovelPageViewController else {
+                return nil
+            }
+            let page = pageController.page
+            guard let index = pages.firstIndex(of: page), index > 0 else { return nil }
             return controller(for: pages[index - 1])
         }
 
@@ -1120,11 +1120,13 @@ struct NovelPagedReaderView: UIViewControllerRepresentable {
             _ pageViewController: UIPageViewController,
             viewControllerAfter viewController: UIViewController
         ) -> UIViewController? {
-            guard let pageController = viewController as? NovelPageViewController,
-                let page = pageController.page,
-                let index = pages.firstIndex(of: page),
-                index + 1 < pages.count
-            else { return nil }
+            guard let pageController = viewController as? NovelPageViewController else {
+                return nil
+            }
+            let page = pageController.page
+            guard let index = pages.firstIndex(of: page), index + 1 < pages.count else {
+                return nil
+            }
             return controller(for: pages[index + 1])
         }
 
