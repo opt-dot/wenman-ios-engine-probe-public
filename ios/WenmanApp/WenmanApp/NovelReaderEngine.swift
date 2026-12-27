@@ -269,6 +269,7 @@ enum NovelReaderTypography {
             var chunk = AttributedString(run.text)
             chunk.font = Font(
                 nsFont(latin: run.latin, options: options, bold: bold, sizeDelta: sizeDelta)
+                    as CTFont
             )
             result.append(chunk)
         }
@@ -276,6 +277,7 @@ enum NovelReaderTypography {
             var chunk = AttributedString(text)
             chunk.font = Font(
                 nsFont(latin: false, options: options, bold: bold, sizeDelta: sizeDelta)
+                    as CTFont
             )
             result.append(chunk)
         }

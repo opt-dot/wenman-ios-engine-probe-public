@@ -2044,7 +2044,13 @@ private struct NovelVerticalReaderContent: View {
             model.loaded[request.chapter] != nil
         else { return }
         let target = targetID(for: request)
-        proxy.scrollTo(target, anchor: .top)
+        // 刚加载完的章节可能还没进入 LazyVStack 的布局，稍后再补一次。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.02) {
+            proxy.scrollTo(target, anchor: .top)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            proxy.scrollTo(target, anchor: .top)
+        }
     }
 
     private func targetID(for request: NovelScrollRequest) -> String {
