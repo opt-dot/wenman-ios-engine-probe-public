@@ -226,6 +226,19 @@ struct MusicSpaceView: View {
             )
             .ignoresSafeArea(.keyboard, edges: .bottom)
             .zIndex(40)
+
+            if MusicDebugFlags.showsFPSHUD {
+                MusicFPSDebugHUD()
+                    .padding(.leading, 10)
+                    .padding(.top, 8)
+                    .frame(
+                        maxWidth: .infinity,
+                        maxHeight: .infinity,
+                        alignment: .topLeading
+                    )
+                    .allowsHitTesting(false)
+                    .zIndex(100)
+            }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selectedTab)
         .onPreferenceChange(MusicDockHeightKey.self) { dockHeight = $0 }
