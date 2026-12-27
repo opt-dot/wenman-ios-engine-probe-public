@@ -192,7 +192,7 @@ struct MusicNowPlayingView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         topBar
-                            .highPriorityGesture(dragGesture)
+                            .simultaneousGesture(dragGesture)
                         artwork(track)
                         titleBlock(track)
                             .opacity(appeared ? 1 : 0)
@@ -244,6 +244,9 @@ struct MusicNowPlayingView: View {
                     .padding(.top, 4)
                     .padding(.bottom, max(36 + bottomInset, 132))
                 }
+                // 拖封面下移时立刻锁住 ScrollView；否则 ScrollView 会抢走竖直手势，
+                // DragGesture 被取消后 onEnded 不触发，dragOffset 卡在半空。
+                .scrollDisabled(dragOffset > 0)
             } else {
                 VStack(spacing: 12) {
                     topBar
@@ -433,7 +436,7 @@ struct MusicNowPlayingView: View {
                 .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
         }
         .padding(.top, 4)
-        .highPriorityGesture(dragGesture)
+        .simultaneousGesture(dragGesture)
     }
 
     private func titleBlock(_ track: MusicTrack) -> some View {
