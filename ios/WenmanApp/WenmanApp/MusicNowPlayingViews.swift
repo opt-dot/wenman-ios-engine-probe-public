@@ -416,7 +416,6 @@ struct MusicNowPlayingView: View {
             .onTapGesture {
                 onClose()
             }
-            .highPriorityGesture(dragGesture)
             .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
 
             artworkActionButtons(track)
@@ -427,6 +426,7 @@ struct MusicNowPlayingView: View {
                 .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
         }
         .padding(.top, 4)
+        .highPriorityGesture(dragGesture)
     }
 
     private func titleBlock(_ track: MusicTrack) -> some View {
