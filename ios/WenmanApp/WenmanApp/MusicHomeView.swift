@@ -195,10 +195,6 @@ struct MusicHomeView: View {
     }
 
     private func handlePinch(_ magnification: CGFloat) {
-        UserDefaults.standard.set(
-            Double(magnification),
-            forKey: "wenman.debug.lastPinchMagnification"
-        )
         let next: MusicLibraryLayout
         if magnification < 0.93 {
             next = libraryLayout.denser
