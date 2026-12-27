@@ -181,13 +181,10 @@ struct MusicNowPlayingView: View {
     @State private var showLyrics = false
     @State private var appeared = false
     @State private var dragOffset: CGFloat = 0
-    /// 跟手位移放在 GestureState：手势被 ScrollView/系统取消时 SwiftUI 会自动归零，
-    /// 不会像 @State 那样把播放页卡在半空。
+    /// 跟手位移同步到 State 驱动界面；GestureState 在手势被 ScrollView/系统取消时
+    /// 会自动归零，onChange 收到归零后把 State 也弹回，不会卡在半空。
     @GestureState private var liveDragOffset: CGFloat = 0
-
-    private var pullOffset: CGFloat {
-        max(dragOffset, liveDragOffset)
-    }
+    @State private var gestureEnded = false
 
     var body: some View {
         ZStack {
@@ -253,7 +250,7 @@ struct MusicNowPlayingView: View {
                 }
                 // 拖封面下移时立刻锁住 ScrollView；否则 ScrollView 会抢走竖直手势，
                 // DragGesture 被取消后 onEnded 不触发，dragOffset 卡在半空。
-                .scrollDisabled(pullOffset > 0)
+                .scrollDisabled(dragOffset > 0)
             } else {
                 VStack(spacing: 12) {
                     topBar
@@ -266,13 +263,25 @@ struct MusicNowPlayingView: View {
                 .padding(.horizontal, 20)
             }
         }
-        .offset(y: pullOffset)
+        .offset(y: dragOffset)
         .scaleEffect(
-            reduceMotion ? 1 : 1 - min(max(pullOffset, 0) / 1200, 0.06),
+            reduceMotion ? 1 : 1 - min(max(dragOffset, 0) / 1200, 0.06),
             anchor: .top
         )
         .preferredColorScheme(.dark)
         .statusBar(hidden: true)
+        .onChange(of: liveDragOffset) { newValue in
+            if newValue > 0 {
+                gestureEnded = false
+                dragOffset = newValue
+            } else if dragOffset > 0 && !gestureEnded {
+                // 手势被系统/ScrollView 取消时没有 onEnded；靠 GestureState
+                // 自动归零把已经下移的播放页弹回去。
+                withAnimation(reduceMotion ? nil : MusicMotion.spring) {
+                    dragOffset = 0
+                }
+            }
+        }
         .sheet(isPresented: $showQueue) {
             MusicQueueView(player: player)
         }
@@ -303,6 +312,7 @@ struct MusicNowPlayingView: View {
                 state = value.translation.height
             }
             .onEnded { value in
+                gestureEnded = true
                 let offset = max(0, value.translation.height)
                 let shouldClose = offset > 100
                     || value.predictedEndTranslation.height > 220
