@@ -172,6 +172,17 @@ struct MusicSpaceView: View {
     @Namespace private var libraryAlbumNamespace
     @Namespace private var searchAlbumNamespace
 
+    /// 底栏当前离屏幕下边缘的视觉留白是「安全区下边距 + 10pt 内边距」。
+    /// 整体下移这个留白的三分之一，让迷你播放器离底边更近一点。
+    private var dockDownShift: CGFloat {
+        let bottomInset = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .first(where: { $0.isKeyWindow })?
+            .safeAreaInsets.bottom ?? 0
+        return (bottomInset + 10) / 3
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
             MusicSpaceAmbientBackground(track: player.current)
@@ -218,6 +229,7 @@ struct MusicSpaceView: View {
             )
             .padding(.horizontal, 10)
             .padding(.bottom, 10)
+            .offset(y: dockDownShift)
             .background(
                 GeometryReader { proxy in
                     Color.clear
