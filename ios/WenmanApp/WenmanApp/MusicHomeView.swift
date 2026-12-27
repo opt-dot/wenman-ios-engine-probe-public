@@ -814,7 +814,8 @@ struct MusicHomeView: View {
                     coverThumb: album.coverThumb,
                     localURL: WenmanDataPaths.localURL(album.coverPath),
                     title: album.title,
-                    placeholderLineWidth: 4
+                    placeholderLineWidth: 4,
+                    maxPixelSize: 256
                 )
                 .frame(width: 52, height: 52)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
