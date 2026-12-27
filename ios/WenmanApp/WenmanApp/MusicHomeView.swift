@@ -1,6 +1,42 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum MusicLibraryLayout: String {
+    case two = "2"
+    case three = "3"
+    case four = "4"
+    case list = "list"
+
+    var columnCount: Int? {
+        switch self {
+        case .two: return 2
+        case .three: return 3
+        case .four: return 4
+        case .list: return nil
+        }
+    }
+
+    var isList: Bool { self == .list }
+
+    var denser: MusicLibraryLayout {
+        switch self {
+        case .two: return .three
+        case .three: return .four
+        case .four: return .list
+        case .list: return .list
+        }
+    }
+
+    var sparser: MusicLibraryLayout {
+        switch self {
+        case .list: return .four
+        case .four: return .three
+        case .three: return .two
+        case .two: return .two
+        }
+    }
+}
+
 struct MusicHomeView: View {
     @ObservedObject var model: OnboardingModel
     @ObservedObject var player: AudioPlayerController
@@ -11,6 +47,7 @@ struct MusicHomeView: View {
     var onSearch: (() -> Void)? = nil
     @StateObject private var localStore = LocalAudioStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("wenman.music.libraryLayout.v1") private var layoutRaw = MusicLibraryLayout.two.rawValue
 
     @State private var activeCategory: MusicLibrarySection?
     @State private var query = ""
@@ -129,6 +166,31 @@ struct MusicHomeView: View {
         }
         .sheet(item: $selectedGroup) { group in
             MusicGroupTracksView(group: group, player: player)
+        }
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onEnded { value in
+                    handlePinch(value)
+                }
+        )
+    }
+
+    private var libraryLayout: MusicLibraryLayout {
+        MusicLibraryLayout(rawValue: layoutRaw) ?? .two
+    }
+
+    private func handlePinch(_ magnification: CGFloat) {
+        let next: MusicLibraryLayout
+        if magnification < 0.93 {
+            next = libraryLayout.denser
+        } else if magnification > 1.07 {
+            next = libraryLayout.sparser
+        } else {
+            return
+        }
+        guard next != libraryLayout else { return }
+        withAnimation(reduceMotion ? nil : MusicMotion.quick) {
+            layoutRaw = next.rawValue
         }
     }
 
@@ -362,7 +424,7 @@ struct MusicHomeView: View {
                 trailingMeta: true
             )
         case .folders:
-            localFolderContent
+            localFolderContent(width: width)
         case .local:
             localContent
         case .recent:
@@ -380,6 +442,20 @@ struct MusicHomeView: View {
             errorText(error)
         } else if displayTracks.isEmpty {
             libraryEmpty("曲库里还没有歌曲。")
+        } else if libraryLayout.isList {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(displayTracks) { track in
+                    PowerampTrackRow(
+                        track: track,
+                        isCurrent: player.isCurrent(track),
+                        showCover: true,
+                        identifier: "musicTrack-\(track.id)"
+                    ) {
+                        player.play(track: track, queue: displayTracks)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
         } else {
             LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
                 ForEach(displayTracks) { track in
@@ -398,6 +474,15 @@ struct MusicHomeView: View {
             errorText(error)
         } else if model.audioAlbumList.isEmpty {
             libraryEmpty("曲库里还没有专辑。桌面导入音频后会显示在这里。")
+        } else if libraryLayout.isList {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(model.audioAlbumList) { album in
+                    if selectedAlbum?.albumId != album.albumId {
+                        albumListRow(album)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
         } else {
             LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
                 ForEach(model.audioAlbumList) { album in
@@ -421,14 +506,16 @@ struct MusicHomeView: View {
             } else {
                 libraryEmpty("还没有可用的专辑艺术家。")
             }
+        } else if libraryLayout.isList {
+            groupListContent(
+                dimension: .albumArtists,
+                title: "专辑艺人",
+                style: .circle,
+                thumbSize: 56,
+                width: width
+            )
         } else {
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 4),
-                    GridItem(.flexible(), spacing: 4),
-                ],
-                spacing: 4
-            ) {
+            LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
                 ForEach(groups) { group in
                     PowerampCircleGridCell(
                         title: group.title,
@@ -463,7 +550,7 @@ struct MusicHomeView: View {
                 libraryEmpty("还没有可用的\(title)。")
             }
         } else {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(groups) { group in
                     PowerampGroupRow(
                         group: group,
@@ -480,7 +567,7 @@ struct MusicHomeView: View {
     }
 
     @ViewBuilder
-    private var localFolderContent: some View {
+    private func localFolderContent(width: CGFloat) -> some View {
         let groups = makeMusicGroups(tracks: localTracks, dimension: .folders)
         if localStore.isImporting {
             importProgressView
@@ -492,14 +579,22 @@ struct MusicHomeView: View {
             EmptyView()
         } else if localTracks.isEmpty {
             localEmpty("从本机导入音乐后，会按文件夹显示在这里。")
+        } else if libraryLayout.isList {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(groups) { group in
+                    PowerampGroupRow(
+                        group: group,
+                        style: .square,
+                        thumbSize: 52,
+                        showsTrailingMeta: true
+                    ) {
+                        selectedGroup = group
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
         } else {
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 4),
-                    GridItem(.flexible(), spacing: 4),
-                ],
-                spacing: 4
-            ) {
+            LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
                 ForEach(groups) { group in
                     PowerampGridCell(
                         title: group.title,
@@ -530,7 +625,7 @@ struct MusicHomeView: View {
         } else if localTracks.isEmpty {
             localEmpty("还没有本地音乐。可以导入音频文件或整个文件夹。")
         } else {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(localTracks) { track in
                     PowerampTrackRow(
                         track: track,
@@ -558,7 +653,7 @@ struct MusicHomeView: View {
         if recentDisplayTracks.isEmpty {
             libraryEmpty("还没有播放记录。")
         } else {
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(recentDisplayTracks) { track in
                     PowerampTrackRow(
                         track: track,
@@ -638,7 +733,7 @@ struct MusicHomeView: View {
     // MARK: - Shared grid/list pieces
 
     private func gridColumns(for width: CGFloat) -> [GridItem] {
-        let count = max(1, min(8, Int(width / 160)))
+        let count = libraryLayout.columnCount ?? max(1, min(8, Int(width / 160)))
         return Array(
             repeating: GridItem(.flexible(), spacing: 4),
             count: count
@@ -660,6 +755,59 @@ struct MusicHomeView: View {
                 selectedAlbum = album
             }
         }
+    }
+
+    private func albumListRow(_ album: OnboardingAudioAlbum) -> some View {
+        Button {
+            withAnimation(reduceMotion ? nil : MusicMotion.spring) {
+                selectedAlbum = album
+            }
+        } label: {
+            HStack(spacing: 12) {
+                MusicCoverArtwork(
+                    coverThumb: album.coverThumb,
+                    localURL: WenmanDataPaths.localURL(album.coverPath),
+                    title: album.title,
+                    placeholderLineWidth: 4
+                )
+                .frame(width: 52, height: 52)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(album.title)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(albumListSubtitle(album))
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(PowerampPalette.tertiaryText)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("\(album.trackCount) 首")
+                        .font(.system(size: 13, weight: .medium).monospacedDigit())
+                        .foregroundStyle(PowerampPalette.tertiaryText)
+                    Text(MusicFormat.duration(album.totalDurationSecs))
+                        .font(.system(size: 12, weight: .regular).monospacedDigit())
+                        .foregroundStyle(PowerampPalette.tertiaryText)
+                }
+            }
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(MusicPressButtonStyle(scale: 0.99, opacity: 0.93))
+        .accessibilityIdentifier("audioAlbum-\(album.albumId)")
+    }
+
+    private func albumListSubtitle(_ album: OnboardingAudioAlbum) -> String {
+        var parts: [String] = []
+        let artist = albumSubtitle(album)
+        if !artist.isEmpty { parts.append(artist) }
+        if let year = album.year { parts.append(String(year)) }
+        return parts.joined(separator: " · ")
     }
 
     private func trackGridCell(
@@ -759,24 +907,51 @@ struct MusicHomeView: View {
         } else {
             if !searchAlbums.isEmpty {
                 searchHeading("专辑", count: searchAlbums.count)
-                LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
-                    ForEach(searchAlbums) { album in
-                        if selectedAlbum?.albumId != album.albumId {
-                            albumGridCell(album)
+                if libraryLayout.isList {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(searchAlbums) { album in
+                            if selectedAlbum?.albumId != album.albumId {
+                                albumListRow(album)
+                            }
                         }
                     }
+                    .padding(.horizontal, 16)
+                } else {
+                    LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
+                        ForEach(searchAlbums) { album in
+                            if selectedAlbum?.albumId != album.albumId {
+                                albumGridCell(album)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 2)
                 }
-                .padding(.horizontal, 2)
             }
             if !searchTracks.isEmpty {
                 searchHeading("歌曲", count: searchTracks.count)
                     .padding(.top, 6)
-                LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
-                    ForEach(searchTracks) { track in
-                        trackGridCell(track, queue: searchTracks)
+                if libraryLayout.isList {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(searchTracks) { track in
+                            PowerampTrackRow(
+                                track: track,
+                                isCurrent: player.isCurrent(track),
+                                showCover: true,
+                                identifier: "musicTrack-\(track.id)"
+                            ) {
+                                player.play(track: track, queue: searchTracks)
+                            }
+                        }
                     }
+                    .padding(.horizontal, 16)
+                } else {
+                    LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
+                        ForEach(searchTracks) { track in
+                            trackGridCell(track, queue: searchTracks)
+                        }
+                    }
+                    .padding(.horizontal, 2)
                 }
-                .padding(.horizontal, 2)
             }
         }
     }
@@ -797,7 +972,7 @@ struct MusicHomeView: View {
             .padding(.vertical, 70)
         } else {
             searchHeading("最近播放", count: recentDisplayTracks.count)
-            VStack(alignment: .leading, spacing: 0) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(recentDisplayTracks) { track in
                     PowerampTrackRow(
                         track: track,
@@ -839,7 +1014,10 @@ struct MusicAlbumDetailView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            MusicSpaceAmbientBackground(
+                ambientHex: album.ambientColor,
+                animationID: album.albumId
+            )
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     topBar

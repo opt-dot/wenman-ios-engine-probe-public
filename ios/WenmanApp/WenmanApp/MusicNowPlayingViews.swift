@@ -2,9 +2,8 @@ import SwiftUI
 
 struct MiniPlayerBar: View {
     @ObservedObject var player: AudioPlayerController
-    @ObservedObject var progress: AudioPlaybackProgress
+    let progress: AudioPlaybackProgress
     let artworkNamespace: Namespace.ID
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let onOpen: () -> Void
 
     var body: some View {
@@ -49,34 +48,7 @@ struct MiniPlayerBar: View {
                 .buttonStyle(MusicPressButtonStyle(scale: 0.99, opacity: 0.95))
                 .accessibilityIdentifier("miniPlayerOpen")
 
-                Button {
-                    player.togglePlayPause()
-                } label: {
-                    ZStack {
-                        if progress.isBuffering {
-                            ProgressView()
-                                .tint(.white)
-                                .frame(width: 30, height: 30)
-                                .transition(.opacity)
-                        } else if player.isPlaying {
-                            Image(systemName: "pause.fill")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
-                                .transition(.scale(scale: 0.7).combined(with: .opacity))
-                        } else {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 16, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 30, height: 30)
-                                .transition(.scale(scale: 0.7).combined(with: .opacity))
-                        }
-                    }
-                    .animation(reduceMotion ? nil : MusicMotion.press, value: progress.isBuffering)
-                    .animation(reduceMotion ? nil : MusicMotion.press, value: player.isPlaying)
-                }
-                .buttonStyle(MusicPressButtonStyle(scale: 0.88, opacity: 0.8))
-                .accessibilityIdentifier("miniPlayerPlayPause")
+                MiniPlayerPlayPauseButton(player: player, progress: progress)
 
                 Button {
                     player.nextTrack()
@@ -92,6 +64,44 @@ struct MiniPlayerBar: View {
             .padding(.vertical, 7)
             .accessibilityIdentifier("miniPlayer")
         }
+    }
+}
+
+/// 单独观察播放进度对象，避免 0.5 秒一次的时间刷新带动整个迷你播放器重算。
+struct MiniPlayerPlayPauseButton: View {
+    @ObservedObject var player: AudioPlayerController
+    @ObservedObject var progress: AudioPlaybackProgress
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            player.togglePlayPause()
+        } label: {
+            ZStack {
+                if progress.isBuffering {
+                    ProgressView()
+                        .tint(.white)
+                        .frame(width: 30, height: 30)
+                        .transition(.opacity)
+                } else if player.isPlaying {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                } else {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 30, height: 30)
+                        .transition(.scale(scale: 0.7).combined(with: .opacity))
+                }
+            }
+            .animation(reduceMotion ? nil : MusicMotion.press, value: progress.isBuffering)
+            .animation(reduceMotion ? nil : MusicMotion.press, value: player.isPlaying)
+        }
+        .buttonStyle(MusicPressButtonStyle(scale: 0.88, opacity: 0.8))
+        .accessibilityIdentifier("miniPlayerPlayPause")
     }
 }
 

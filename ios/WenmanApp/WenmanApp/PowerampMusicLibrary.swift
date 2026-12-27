@@ -325,7 +325,7 @@ struct PowerampTrackRow: View {
                         title: track.title,
                         placeholderLineWidth: 3
                     )
-                    .frame(width: 44, height: 44)
+                    .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 VStack(alignment: .leading, spacing: 2) {
@@ -341,22 +341,75 @@ struct PowerampTrackRow: View {
                         )
                         .lineLimit(1)
                     if showSubtitle {
-                        Text(track.displayArtist)
+                        Text(subtitleText)
                             .font(.system(size: 13, weight: .regular))
                             .foregroundStyle(PowerampPalette.tertiaryText)
                             .lineLimit(1)
                     }
                 }
                 Spacer(minLength: 8)
-                Text(MusicFormat.duration(track.durationSecs))
-                    .font(.system(size: 13, weight: .regular).monospacedDigit())
-                    .foregroundStyle(PowerampPalette.tertiaryText)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(primaryMetadata)
+                        .font(.system(size: 13, weight: .regular).monospacedDigit())
+                        .foregroundStyle(PowerampPalette.tertiaryText)
+                        .lineLimit(1)
+                    if let qualityMetadata {
+                        Text(qualityMetadata)
+                            .font(.system(size: 11, weight: .regular).monospacedDigit())
+                            .foregroundStyle(PowerampPalette.tertiaryText.opacity(0.82))
+                            .lineLimit(1)
+                    }
+                }
             }
+            .padding(.horizontal, 10)
             .padding(.vertical, 7)
+            .background(
+                isCurrent ? Color.white.opacity(0.09) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(MusicPressButtonStyle(scale: 0.99, opacity: 0.93))
         .accessibilityIdentifier(identifier ?? "powerampTrack-\(track.id)")
+    }
+
+    private var subtitleText: String {
+        let artist = track.displayArtist
+        let album = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        return album.isEmpty ? artist : "\(artist) · \(album)"
+    }
+
+    private var formatLabel: String? {
+        guard let format = track.format?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !format.isEmpty
+        else { return nil }
+        return format.lowercased()
+    }
+
+    private var primaryMetadata: String {
+        let duration = MusicFormat.duration(track.durationSecs)
+        guard let formatLabel else { return duration }
+        return "\(duration) | \(formatLabel)"
+    }
+
+    private var qualityMetadata: String? {
+        var parts: [String] = []
+        if let bitDepth = track.bitDepth, bitDepth > 0 {
+            parts.append("\(bitDepth)bit")
+        }
+        if let sampleRate = track.sampleRate, sampleRate > 0 {
+            let khz = Double(sampleRate) / 1000
+            if khz == khz.rounded() {
+                parts.append("\(Int(khz))kHz")
+            } else {
+                parts.append(String(format: "%.1fkHz", khz))
+            }
+        }
+        if parts.isEmpty, let bitrate = track.bitrateKbps, bitrate > 0 {
+            parts.append("\(bitrate)kbps")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 

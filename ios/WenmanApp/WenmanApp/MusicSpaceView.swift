@@ -122,7 +122,6 @@ private struct MusicDockHeightKey: PreferenceKey {
 /// 迷你播放器 + 播放进度条 + 音乐 tab 栏的统一悬浮胶囊。
 struct MusicSpaceDock: View {
     @ObservedObject var player: AudioPlayerController
-    @ObservedObject var progress: AudioPlaybackProgress
     let artworkNamespace: Namespace.ID
     @Binding var selectedTab: MusicSpaceTab
     let showsMiniPlayer: Bool
@@ -135,13 +134,13 @@ struct MusicSpaceDock: View {
             if showsMiniPlayer, player.current != nil {
                 MiniPlayerBar(
                     player: player,
-                    progress: progress,
+                    progress: player.progress,
                     artworkNamespace: artworkNamespace,
                     onOpen: onOpenNowPlaying
                 )
                 .transition(.opacity)
 
-                MusicDockProgressBar(player: player, progress: progress)
+                MusicDockProgressBar(player: player, progress: player.progress)
                     .transition(.opacity)
             }
 
@@ -213,7 +212,6 @@ struct MusicSpaceView: View {
 
             MusicSpaceDock(
                 player: player,
-                progress: player.progress,
                 artworkNamespace: nowPlayingNamespace,
                 selectedTab: selectedTabBinding,
                 showsMiniPlayer: player.current != nil && !showNowPlaying,
@@ -328,11 +326,22 @@ struct MusicSpaceView: View {
 
 /// 音乐库/列表页的全屏底色：从当前曲目的环境色延伸出来，替代纯黑底栏。
 struct MusicSpaceAmbientBackground: View {
-    let track: MusicTrack?
+    let ambientHex: String?
+    let animationID: String?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    init(track: MusicTrack?) {
+        ambientHex = track?.ambientColor
+        animationID = track?.id
+    }
+
+    init(ambientHex: String?, animationID: String? = nil) {
+        self.ambientHex = ambientHex
+        self.animationID = animationID
+    }
+
     var body: some View {
-        let ambient = MusicColor.ambient(hex: track?.ambientColor)
+        let ambient = MusicColor.ambient(hex: ambientHex)
         ZStack {
             Color.black
             LinearGradient(
@@ -348,7 +357,7 @@ struct MusicSpaceAmbientBackground: View {
             Color.black.opacity(0.12)
         }
         .ignoresSafeArea()
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: track?.id)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: animationID)
     }
 }
 
