@@ -45,6 +45,12 @@ struct MusicHomeView: View {
     var searchMode = false
     var autoLoadAudio = true
     var onSearch: (() -> Void)? = nil
+    /// 曲库封面 → 播放页封面的共享 hero 空间；不传时退化为普通点击播放。
+    var trackHeroNamespace: Namespace.ID? = nil
+    /// 正在展示播放页的源歌曲：源封面暂时隐藏，让 hero 目标接管动画。
+    var heroHiddenTrackID: String? = nil
+    /// 从曲库封面点开时同时打开播放页；nil 则仍然是只播放 + 迷你播放器换歌。
+    var onPlayFromCover: ((MusicTrack, [MusicTrack]) -> Void)? = nil
     @StateObject private var localStore = LocalAudioStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage("wenman.music.libraryLayout.v1") private var layoutRaw = MusicLibraryLayout.two.rawValue
@@ -185,6 +191,62 @@ struct MusicHomeView: View {
     private func refreshMusicCatalogs() {
         player.updateVersionCatalog(allTracks)
         player.updatePlaybackResolutionCatalog(playbackResolutionTracks)
+        MusicArtworkLoader.shared.startBackfill(tracks: allTracks)
+    }
+
+    private func playTrack(
+        _ track: MusicTrack,
+        queue: [MusicTrack],
+        fromCover: Bool = true
+    ) {
+        if fromCover, let onPlayFromCover {
+            onPlayFromCover(track, queue)
+        } else {
+            player.play(track: track, queue: queue)
+        }
+    }
+
+    /// 可见行 + 前后窗口预取。LazyVGrid 不会一次性创建全部 cell，
+    /// onAppear 时顺手把后面 8 张、前面 3 张封面预热到内存/磁盘。
+    private func prefetchArtwork(
+        track: MusicTrack,
+        index: Int,
+        in tracks: [MusicTrack],
+        maxPixel: Int
+    ) {
+        guard !tracks.isEmpty else { return }
+        let lower = max(0, index - 3)
+        let upper = min(tracks.count - 1, index + 8)
+        guard lower <= upper else { return }
+        for offset in lower...upper {
+            let item = tracks[offset]
+            MusicArtworkLoader.shared.prefetch(
+                coverThumb: item.coverThumb,
+                localURL: item.localArtworkURL,
+                maxPixel: maxPixel,
+                priority: offset >= index && offset <= index + 2 ? .normal : .low
+            )
+        }
+    }
+
+    private func prefetchAlbumArtwork(
+        album: OnboardingAudioAlbum,
+        index: Int,
+        in albums: [OnboardingAudioAlbum]
+    ) {
+        guard !albums.isEmpty else { return }
+        let lower = max(0, index - 2)
+        let upper = min(albums.count - 1, index + 6)
+        guard lower <= upper else { return }
+        for offset in lower...upper {
+            let item = albums[offset]
+            MusicArtworkLoader.shared.prefetch(
+                coverThumb: item.coverThumb,
+                localURL: WenmanDataPaths.localURL(item.coverPath),
+                maxPixel: 384,
+                priority: .low
+            )
+        }
     }
 
     private var layoutMagnificationGesture: some Gesture {
@@ -454,22 +516,28 @@ struct MusicHomeView: View {
             libraryEmpty("曲库里还没有歌曲。")
         } else if libraryLayout.isList {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(displayTracks) { track in
+                ForEach(Array(displayTracks.enumerated()), id: \.element.id) { index, track in
                     PowerampTrackRow(
                         track: track,
                         isCurrent: player.isCurrent(track),
                         showCover: true,
+                        heroID: trackHeroID(track),
+                        heroNamespace: trackHeroNamespace,
+                        heroArtworkHidden: isHeroSourceHidden(track),
                         identifier: "musicTrack-\(track.id)"
                     ) {
-                        player.play(track: track, queue: displayTracks)
+                        playTrack(track, queue: displayTracks)
+                    }
+                    .onAppear {
+                        prefetchArtwork(track: track, index: index, in: displayTracks, maxPixel: 256)
                     }
                 }
             }
             .padding(.horizontal, 16)
         } else {
             LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
-                ForEach(displayTracks) { track in
-                    trackGridCell(track, queue: displayTracks)
+                ForEach(Array(displayTracks.enumerated()), id: \.element.id) { index, track in
+                    trackGridCell(track, queue: displayTracks, index: index)
                 }
             }
             .padding(.horizontal, 2)
@@ -486,18 +554,32 @@ struct MusicHomeView: View {
             libraryEmpty("曲库里还没有专辑。桌面导入音频后会显示在这里。")
         } else if libraryLayout.isList {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(model.audioAlbumList) { album in
+                ForEach(Array(model.audioAlbumList.enumerated()), id: \.element.id) { index, album in
                     if selectedAlbum?.albumId != album.albumId {
                         albumListRow(album)
+                            .onAppear {
+                                prefetchAlbumArtwork(
+                                    album: album,
+                                    index: index,
+                                    in: model.audioAlbumList
+                                )
+                            }
                     }
                 }
             }
             .padding(.horizontal, 16)
         } else {
             LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
-                ForEach(model.audioAlbumList) { album in
+                ForEach(Array(model.audioAlbumList.enumerated()), id: \.element.id) { index, album in
                     if selectedAlbum?.albumId != album.albumId {
                         albumGridCell(album)
+                            .onAppear {
+                                prefetchAlbumArtwork(
+                                    album: album,
+                                    index: index,
+                                    in: model.audioAlbumList
+                                )
+                            }
                     }
                 }
             }
@@ -672,14 +754,20 @@ struct MusicHomeView: View {
             localEmpty("还没有本地音乐。可以导入音频文件或整个文件夹。")
         } else {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(localTracks) { track in
+                ForEach(Array(localTracks.enumerated()), id: \.element.id) { index, track in
                     PowerampTrackRow(
                         track: track,
                         isCurrent: player.isCurrent(track),
                         showCover: true,
+                        heroID: trackHeroID(track),
+                        heroNamespace: trackHeroNamespace,
+                        heroArtworkHidden: isHeroSourceHidden(track),
                         identifier: "musicTrack-\(track.id)"
                     ) {
-                        player.play(track: track, queue: localTracks)
+                        playTrack(track, queue: localTracks)
+                    }
+                    .onAppear {
+                        prefetchArtwork(track: track, index: index, in: localTracks, maxPixel: 256)
                     }
                     .contextMenu {
                         Button(role: .destructive) {
@@ -700,14 +788,25 @@ struct MusicHomeView: View {
             libraryEmpty("还没有播放记录。")
         } else {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(recentDisplayTracks) { track in
+                ForEach(Array(recentDisplayTracks.enumerated()), id: \.element.id) { index, track in
                     PowerampTrackRow(
                         track: track,
                         isCurrent: player.isCurrent(track),
                         showCover: true,
+                        heroID: trackHeroID(track),
+                        heroNamespace: trackHeroNamespace,
+                        heroArtworkHidden: isHeroSourceHidden(track),
                         identifier: "musicTrack-\(track.id)"
                     ) {
-                        player.play(track: track, queue: recentDisplayTracks)
+                        playTrack(track, queue: recentDisplayTracks)
+                    }
+                    .onAppear {
+                        prefetchArtwork(
+                            track: track,
+                            index: index,
+                            in: recentDisplayTracks,
+                            maxPixel: 256
+                        )
                     }
                 }
             }
@@ -801,6 +900,14 @@ struct MusicHomeView: View {
                 selectedAlbum = album
             }
         }
+        .onAppear {
+            MusicArtworkLoader.shared.prefetch(
+                coverThumb: album.coverThumb,
+                localURL: WenmanDataPaths.localURL(album.coverPath),
+                maxPixel: 384,
+                priority: .low
+            )
+        }
     }
 
     private func albumListRow(_ album: OnboardingAudioAlbum) -> some View {
@@ -847,6 +954,14 @@ struct MusicHomeView: View {
         }
         .buttonStyle(MusicPressButtonStyle(scale: 0.99, opacity: 0.93))
         .accessibilityIdentifier("audioAlbum-\(album.albumId)")
+        .onAppear {
+            MusicArtworkLoader.shared.prefetch(
+                coverThumb: album.coverThumb,
+                localURL: WenmanDataPaths.localURL(album.coverPath),
+                maxPixel: 256,
+                priority: .low
+            )
+        }
     }
 
     private func albumListSubtitle(_ album: OnboardingAudioAlbum) -> String {
@@ -859,7 +974,8 @@ struct MusicHomeView: View {
 
     private func trackGridCell(
         _ track: MusicTrack,
-        queue: [MusicTrack]
+        queue: [MusicTrack],
+        index: Int = 0
     ) -> some View {
         PowerampGridCell(
             title: track.title,
@@ -868,10 +984,27 @@ struct MusicHomeView: View {
             localURL: track.localArtworkURL,
             cornerRadius: 16,
             isCurrent: player.isCurrent(track),
+            heroID: trackHeroID(track),
+            heroNamespace: trackHeroNamespace,
+            heroArtworkHidden: isHeroSourceHidden(track),
+            artworkMaxPixel: 384,
             identifier: "musicTrack-\(track.id)"
         ) {
-            player.play(track: track, queue: queue)
+            playTrack(track, queue: queue)
         }
+        .onAppear {
+            prefetchArtwork(track: track, index: index, in: queue, maxPixel: 384)
+        }
+    }
+
+    private func trackHeroID(_ track: MusicTrack) -> String? {
+        guard trackHeroNamespace != nil else { return nil }
+        return MusicHeroID.trackArtwork(track.id)
+    }
+
+    private func isHeroSourceHidden(_ track: MusicTrack) -> Bool {
+        guard let heroHiddenTrackID else { return false }
+        return heroHiddenTrackID == track.id
     }
 
     private func albumSubtitle(_ album: OnboardingAudioAlbum) -> String {
@@ -980,22 +1113,33 @@ struct MusicHomeView: View {
                     .padding(.top, 6)
                 if libraryLayout.isList {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(searchTracks) { track in
+                        ForEach(Array(searchTracks.enumerated()), id: \.element.id) { index, track in
                             PowerampTrackRow(
                                 track: track,
                                 isCurrent: player.isCurrent(track),
                                 showCover: true,
+                                heroID: trackHeroID(track),
+                                heroNamespace: trackHeroNamespace,
+                                heroArtworkHidden: isHeroSourceHidden(track),
                                 identifier: "musicTrack-\(track.id)"
                             ) {
-                                player.play(track: track, queue: searchTracks)
+                                playTrack(track, queue: searchTracks)
+                            }
+                            .onAppear {
+                                prefetchArtwork(
+                                    track: track,
+                                    index: index,
+                                    in: searchTracks,
+                                    maxPixel: 256
+                                )
                             }
                         }
                     }
                     .padding(.horizontal, 16)
                 } else {
                     LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
-                        ForEach(searchTracks) { track in
-                            trackGridCell(track, queue: searchTracks)
+                        ForEach(Array(searchTracks.enumerated()), id: \.element.id) { index, track in
+                            trackGridCell(track, queue: searchTracks, index: index)
                         }
                     }
                     .padding(.horizontal, 2)
@@ -1021,14 +1165,25 @@ struct MusicHomeView: View {
         } else {
             searchHeading("最近播放", count: recentDisplayTracks.count)
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(recentDisplayTracks) { track in
+                ForEach(Array(recentDisplayTracks.enumerated()), id: \.element.id) { index, track in
                     PowerampTrackRow(
                         track: track,
                         isCurrent: player.isCurrent(track),
                         showCover: true,
+                        heroID: trackHeroID(track),
+                        heroNamespace: trackHeroNamespace,
+                        heroArtworkHidden: isHeroSourceHidden(track),
                         identifier: "musicTrack-\(track.id)"
                     ) {
-                        player.play(track: track, queue: recentDisplayTracks)
+                        playTrack(track, queue: recentDisplayTracks)
+                    }
+                    .onAppear {
+                        prefetchArtwork(
+                            track: track,
+                            index: index,
+                            in: recentDisplayTracks,
+                            maxPixel: 256
+                        )
                     }
                 }
             }

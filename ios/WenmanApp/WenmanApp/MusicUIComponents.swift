@@ -183,219 +183,6 @@ enum MusicColor {
     }
 }
 
-final class MusicArtworkLoader {
-    static let shared = MusicArtworkLoader()
-
-    private let cache = NSCache<NSString, UIImage>()
-    private let backdropCache = NSCache<NSString, UIImage>()
-    private let queue = DispatchQueue(label: "com.wenman.music.artwork", qos: .utility)
-    private let ciContext = CIContext()
-
-    private init() {
-        cache.countLimit = 320
-        cache.totalCostLimit = 96 * 1024 * 1024
-        backdropCache.countLimit = 8
-    }
-
-    private func baseKey(coverThumb: String?, localURL: URL?) -> String? {
-        if let coverThumb, !coverThumb.isEmpty {
-            return "data:\(coverThumb.count)-\(coverThumb.prefix(64))-\(coverThumb.suffix(48))"
-        } else if let localURL {
-            return "file:\(localURL.path)"
-        }
-        return nil
-    }
-
-    private func cacheKey(
-        coverThumb: String?,
-        localURL: URL?,
-        maxPixel: Int
-    ) -> NSString? {
-        guard let base = baseKey(coverThumb: coverThumb, localURL: localURL) else {
-            return nil
-        }
-        return "\(base):\(maxPixel)" as NSString
-    }
-
-    func cachedImage(
-        coverThumb: String?,
-        localURL: URL?,
-        maxPixel: Int = 512
-    ) -> UIImage? {
-        guard let key = cacheKey(
-            coverThumb: coverThumb,
-            localURL: localURL,
-            maxPixel: maxPixel
-        ) else { return nil }
-        return cache.object(forKey: key)
-    }
-
-    func load(
-        coverThumb: String?,
-        localURL: URL?,
-        maxPixel: Int = 512
-    ) async -> UIImage? {
-        guard let key = cacheKey(
-            coverThumb: coverThumb,
-            localURL: localURL,
-            maxPixel: maxPixel
-        ) else {
-            return nil
-        }
-        if let cached = cache.object(forKey: key) {
-            return cached
-        }
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                let image = self.decodeImage(
-                    coverThumb: coverThumb,
-                    localURL: localURL,
-                    maxPixel: maxPixel
-                )
-                if let image {
-                    self.cache.setObject(
-                        image,
-                        forKey: key,
-                        cost: self.cacheCost(of: image)
-                    )
-                }
-                continuation.resume(returning: image)
-            }
-        }
-    }
-
-    private func cacheCost(of image: UIImage) -> Int {
-        if let cgImage = image.cgImage {
-            return cgImage.bytesPerRow * cgImage.height
-        }
-        return Int(image.size.width * image.size.height * image.scale * image.scale * 4)
-    }
-
-    /// 返回已经预模糊的低分辨率背景图，避免播放页每帧对全屏图实时做高斯模糊。
-    func cachedBackdrop(coverThumb: String?, localURL: URL?) -> UIImage? {
-        guard let key = baseKey(coverThumb: coverThumb, localURL: localURL) else {
-            return nil
-        }
-        return backdropCache.object(forKey: "backdrop:\(key)" as NSString)
-    }
-
-    func loadBackdrop(coverThumb: String?, localURL: URL?) async -> UIImage? {
-        guard let key = baseKey(coverThumb: coverThumb, localURL: localURL) else {
-            return nil
-        }
-        let backdropKey = "backdrop:\(key)" as NSString
-        if let cached = backdropCache.object(forKey: backdropKey) {
-            return cached
-        }
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                let source = self.decodeImage(
-                    coverThumb: coverThumb,
-                    localURL: localURL,
-                    maxPixel: 512
-                )
-                let backdrop = source.flatMap { self.makeBlurredBackdrop(from: $0) }
-                if let backdrop {
-                    self.backdropCache.setObject(backdrop, forKey: backdropKey)
-                }
-                continuation.resume(returning: backdrop)
-            }
-        }
-    }
-
-    private func decodeImage(
-        coverThumb: String?,
-        localURL: URL?,
-        maxPixel: Int
-    ) -> UIImage? {
-        if let coverThumb, !coverThumb.isEmpty {
-            var payload = coverThumb
-            if let comma = payload.firstIndex(of: ",") {
-                payload = String(payload[payload.index(after: comma)...])
-            }
-            if let data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) {
-                return Self.downsampledImage(data: data, maxPixel: maxPixel)
-            }
-            return nil
-        }
-        if let localURL {
-            return Self.downsampledImage(url: localURL, maxPixel: maxPixel)
-        }
-        return nil
-    }
-
-    private static func downsampledImage(data: Data, maxPixel: Int) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return UIImage(data: data)
-        }
-        return thumbnail(from: source, maxPixel: maxPixel) ?? UIImage(data: data)
-    }
-
-    private static func downsampledImage(url: URL, maxPixel: Int) -> UIImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
-            return UIImage(contentsOfFile: url.path)
-        }
-        return thumbnail(from: source, maxPixel: maxPixel)
-            ?? UIImage(contentsOfFile: url.path)
-    }
-
-    private static func thumbnail(from source: CGImageSource, maxPixel: Int) -> UIImage? {
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(
-            source,
-            0,
-            options as CFDictionary
-        ) else { return nil }
-        return UIImage(cgImage: image)
-    }
-
-    private func makeBlurredBackdrop(from image: UIImage) -> UIImage? {
-        // 与播放页现行视觉一致：先等比铺满，再放大 1.3 倍、做 58pt 的模糊。
-        // 这里在 160×346 的小图上预渲染等价的模糊，显示时再放大到全屏，
-        // 避免 SwiftUI 在每一帧对全屏大图做实时高斯模糊。
-        let targetSize = CGSize(width: 160, height: 346)
-        let visualScale: CGFloat = 1.3
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        let rendered = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
-            guard image.size.width > 0, image.size.height > 0 else { return }
-            let scale = max(
-                targetSize.width / image.size.width,
-                targetSize.height / image.size.height
-            ) * visualScale
-            let drawSize = CGSize(
-                width: image.size.width * scale,
-                height: image.size.height * scale
-            )
-            let origin = CGPoint(
-                x: (targetSize.width - drawSize.width) / 2,
-                y: (targetSize.height - drawSize.height) / 2
-            )
-            image.draw(in: CGRect(origin: origin, size: drawSize))
-        }
-        guard let input = CIImage(image: rendered),
-            let blur = CIFilter(name: "CIGaussianBlur")
-        else {
-            return rendered
-        }
-        let extent = input.extent
-        blur.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
-        blur.setValue(32.0, forKey: kCIInputRadiusKey)
-        guard let output = blur.outputImage?.cropped(to: extent),
-            let cgImage = ciContext.createCGImage(output, from: extent)
-        else {
-            return rendered
-        }
-        return UIImage(cgImage: cgImage)
-    }
-}
-
 struct MusicArtworkView: View {
     let coverThumb: String?
     let localURL: URL?
@@ -440,7 +227,12 @@ struct MusicArtworkView: View {
         if let coverThumb, !coverThumb.isEmpty {
             return "data-\(coverThumb.count)-\(coverThumb.prefix(48))-\(coverThumb.suffix(32))\(sizeSuffix)"
         }
-        if let localURL { return "file-\(localURL.path)\(sizeSuffix)" }
+        if let localURL {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
+            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return "file-\(localURL.path)-\(size)-\(Int64(mtime))\(sizeSuffix)"
+        }
         return "fallback-\(title)\(sizeSuffix)"
     }
 
@@ -474,7 +266,7 @@ struct MusicArtworkView: View {
             }
             .clipped()
             .task(id: imageKey) {
-                if loadedKey == imageKey {
+                if loadedKey == imageKey, image != nil {
                     return
                 }
                 if let cached = MusicArtworkLoader.shared.cachedImage(
@@ -486,17 +278,22 @@ struct MusicArtworkView: View {
                     loadedKey = imageKey
                     return
                 }
-                image = nil
+                // 换歌/复用格子时保留上一张图，等新图就绪后再替换，避免先黑一下。
                 let loaded = await MusicArtworkLoader.shared.load(
                     coverThumb: coverThumb,
                     localURL: localURL,
-                    maxPixel: maxPixelSize
+                    maxPixel: maxPixelSize,
+                    priority: maxPixelSize >= 1024 ? .high : .normal
                 )
                 guard !Task.isCancelled else { return }
                 loadedKey = imageKey
+                guard let loaded else {
+                    image = nil
+                    return
+                }
                 // 小尺寸缩略图在快速滚动时只做直接替换，避免几十张图同时追加
-                // SwiftUI 过渡事务把主线程拖慢；播放页大图仍保留渐显。
-                if UIAccessibility.isReduceMotionEnabled || maxPixelSize <= 512 {
+                // SwiftUI 过渡事务把主线程拖慢；播放页大图交叉淡入。
+                if UIAccessibility.isReduceMotionEnabled || maxPixelSize < 1024 || image == nil {
                     image = loaded
                 } else {
                     withAnimation(MusicMotion.standard) {

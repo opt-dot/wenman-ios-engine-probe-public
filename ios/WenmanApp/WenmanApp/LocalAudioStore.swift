@@ -46,6 +46,9 @@ final class LocalAudioStore: ObservableObject {
             return
         }
         records = (try? JSONDecoder().decode([LocalAudioRecord].self, from: data)) ?? []
+        if !records.isEmpty {
+            MusicArtworkLoader.shared.startBackfill(tracks: tracks)
+        }
         if records.contains(where: { $0.v5TrackUid == nil && $0.sourceTrackId == nil }) {
             Task { await self.registerPendingRecords() }
         }
@@ -86,6 +89,10 @@ final class LocalAudioStore: ObservableObject {
                     options: .atomic
                 )) != nil {
                     record.artworkRelativePath = rel
+                    await MusicArtworkLoader.shared.prepareAllVariants(
+                        coverThumb: nil,
+                        localURL: rootURL.appendingPathComponent(rel)
+                    )
                 }
             }
             if record.lyricsRelativePath == nil,
@@ -151,6 +158,16 @@ final class LocalAudioStore: ObservableObject {
             }
         }
         let fileURL = rootURL.appendingPathComponent(record.relativePath)
+        if let artwork = record.artworkRelativePath {
+            MusicArtworkLoader.shared.invalidate(
+                localURL: rootURL.appendingPathComponent(artwork)
+            )
+        }
+        if let v5Cover = record.v5CoverPath {
+            MusicArtworkLoader.shared.invalidate(
+                localURL: WenmanDataPaths.localURL(v5Cover) ?? rootURL.appendingPathComponent(v5Cover)
+            )
+        }
         try? fileManager.removeItem(at: fileURL)
         if let artwork = record.artworkRelativePath {
             try? fileManager.removeItem(at: rootURL.appendingPathComponent(artwork))
@@ -320,6 +337,17 @@ final class LocalAudioStore: ObservableObject {
         )
         records.append(record)
         save()
+        if let artworkRelativePath {
+            await MusicArtworkLoader.shared.prepareAllVariants(
+                coverThumb: nil,
+                localURL: rootURL.appendingPathComponent(artworkRelativePath)
+            )
+        } else if let coverThumb = track.coverThumb, !coverThumb.isEmpty {
+            await MusicArtworkLoader.shared.prepareAllVariants(
+                coverThumb: coverThumb,
+                localURL: nil
+            )
+        }
         return true
     }
 
@@ -484,6 +512,10 @@ private enum LocalAudioImporter {
             let artworkURL = rootURL.appendingPathComponent(rel)
             if (try? artworkData.write(to: artworkURL, options: .atomic)) != nil {
                 artworkRelativePath = rel
+                await MusicArtworkLoader.shared.prepareAllVariants(
+                    coverThumb: nil,
+                    localURL: artworkURL
+                )
             }
         }
         var folder = folderName

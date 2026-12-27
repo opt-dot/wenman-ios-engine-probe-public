@@ -150,6 +150,9 @@ struct V5VideoSetFlagsResult: Decodable {
 extension Notification.Name {
     /// 本地曲目登记/删除后通知界面重新从 v5.1 业务库刷新音频列表。
     static let v5LocalAudioChanged = Notification.Name("wenman.v5.localAudioChanged")
+    /// v5_tick 落库后通知小说书架重新拉取 v5.1 AI 投影，避免书架
+    /// 停在同步前/同步中的旧目录和旧合成消息号上。
+    static let v5LocalAiChanged = Notification.Name("wenman.v5.localAiChanged")
 }
 
 struct V5SyncStatus: Decodable {

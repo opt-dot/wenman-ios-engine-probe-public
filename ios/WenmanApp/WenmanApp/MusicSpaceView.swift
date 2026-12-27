@@ -168,6 +168,9 @@ struct MusicSpaceView: View {
     @State private var selectedAlbum: OnboardingAudioAlbum?
     @State private var showNowPlaying = false
     @State private var dockHeight: CGFloat = 0
+    @State private var nowPlayingHeroTrackID: String?
+    @State private var nowPlayingHeroFromLibrary = false
+    @State private var heroHiddenTrackID: String?
     @Namespace private var nowPlayingNamespace
     @Namespace private var libraryAlbumNamespace
     @Namespace private var searchAlbumNamespace
@@ -211,6 +214,10 @@ struct MusicSpaceView: View {
                     player: player,
                     progress: player.progress,
                     artworkNamespace: nowPlayingNamespace,
+                    artworkHeroID: nowPlayingHeroFromLibrary
+                        ? MusicHeroID.trackArtwork(nowPlayingHeroTrackID ?? "")
+                        : MusicHeroID.nowPlayingArtwork,
+                    artworkHeroIsSource: !nowPlayingHeroFromLibrary,
                     bottomInset: dockHeight
                 ) {
                     closeNowPlaying()
@@ -277,6 +284,11 @@ struct MusicSpaceView: View {
                     withAnimation(reduceMotion ? nil : MusicMotion.quick) {
                         selectedTab = .search
                     }
+                },
+                trackHeroNamespace: nowPlayingNamespace,
+                heroHiddenTrackID: heroHiddenTrackID,
+                onPlayFromCover: { track, queue in
+                    openNowPlayingFromCover(track: track, queue: queue)
                 }
             )
             .id(MusicSpaceTab.library)
@@ -288,7 +300,12 @@ struct MusicSpaceView: View {
                 selectedAlbum: $selectedAlbum,
                 albumNamespace: searchAlbumNamespace,
                 searchMode: true,
-                autoLoadAudio: false
+                autoLoadAudio: false,
+                trackHeroNamespace: nowPlayingNamespace,
+                heroHiddenTrackID: heroHiddenTrackID,
+                onPlayFromCover: { track, queue in
+                    openNowPlayingFromCover(track: track, queue: queue)
+                }
             )
             .id(MusicSpaceTab.search)
             .transition(.opacity)
@@ -300,6 +317,21 @@ struct MusicSpaceView: View {
     }
 
     private func openNowPlaying() {
+        nowPlayingHeroTrackID = nil
+        nowPlayingHeroFromLibrary = false
+        heroHiddenTrackID = nil
+        withAnimation(reduceMotion ? nil : MusicMotion.spring) {
+            showNowPlaying = true
+        }
+    }
+
+    /// 曲库封面点击：立刻播放并打开播放页，源封面与目标封面共用 matchedGeometry，
+    /// 播放页其余部件/背景通过 appeared 状态渐显。
+    private func openNowPlayingFromCover(track: MusicTrack, queue: [MusicTrack]) {
+        nowPlayingHeroTrackID = track.id
+        nowPlayingHeroFromLibrary = true
+        heroHiddenTrackID = track.id
+        player.play(track: track, queue: queue)
         withAnimation(reduceMotion ? nil : MusicMotion.spring) {
             showNowPlaying = true
         }
@@ -308,6 +340,16 @@ struct MusicSpaceView: View {
     private func closeNowPlaying() {
         withAnimation(reduceMotion ? nil : MusicMotion.spring) {
             showNowPlaying = false
+        }
+        scheduleHeroCleanup()
+    }
+
+    private func scheduleHeroCleanup() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            guard !self.showNowPlaying else { return }
+            self.nowPlayingHeroFromLibrary = false
+            self.heroHiddenTrackID = nil
+            self.nowPlayingHeroTrackID = nil
         }
     }
 
@@ -321,6 +363,7 @@ struct MusicSpaceView: View {
                         selectedTab = tab
                     }
                     selectedAlbum = nil
+                    scheduleHeroCleanup()
                 } else {
                     withAnimation(reduceMotion ? nil : MusicMotion.quick) {
                         selectedTab = tab
@@ -336,6 +379,7 @@ struct MusicSpaceView: View {
             withAnimation(reduceMotion ? nil : MusicMotion.spring) {
                 showNowPlaying = false
             }
+            scheduleHeroCleanup()
         }
         onExit()
     }

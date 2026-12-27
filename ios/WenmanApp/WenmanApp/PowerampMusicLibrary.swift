@@ -174,6 +174,8 @@ struct PowerampGridCell: View {
     var isCurrent = false
     var heroID: String? = nil
     var heroNamespace: Namespace.ID? = nil
+    var heroArtworkHidden = false
+    var artworkMaxPixel = 384
     var identifier: String? = nil
     let onTap: () -> Void
 
@@ -230,7 +232,7 @@ struct PowerampGridCell: View {
             localURL: localURL,
             title: title,
             placeholderLineWidth: 6,
-            maxPixelSize: 512
+            maxPixelSize: artworkMaxPixel
         )
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -238,6 +240,7 @@ struct PowerampGridCell: View {
         if let heroID, let heroNamespace {
             base
                 .matchedGeometryEffect(id: heroID, in: heroNamespace)
+                .opacity(heroArtworkHidden ? 0 : 1)
                 .padding(6)
         } else {
             base.padding(6)
@@ -279,7 +282,7 @@ struct PowerampCircleGridCell: View {
                     localURL: localURL,
                     title: title,
                     placeholderLineWidth: 5,
-                    maxPixelSize: 512
+                    maxPixelSize: 384
                 )
                 .aspectRatio(1, contentMode: .fit)
                 .clipShape(Circle())
@@ -306,6 +309,9 @@ struct PowerampTrackRow: View {
     var showCover = true
     var number: Int? = nil
     var showSubtitle = true
+    var heroID: String? = nil
+    var heroNamespace: Namespace.ID? = nil
+    var heroArtworkHidden = false
     var identifier: String? = nil
     let onTap: () -> Void
 
@@ -319,15 +325,7 @@ struct PowerampTrackRow: View {
                         .frame(width: 26, alignment: .leading)
                 }
                 if showCover {
-                    MusicCoverArtwork(
-                        coverThumb: track.coverThumb,
-                        localURL: track.localArtworkURL,
-                        title: track.title,
-                        placeholderLineWidth: 3,
-                        maxPixelSize: 256
-                    )
-                    .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    coverView
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
@@ -374,6 +372,27 @@ struct PowerampTrackRow: View {
         }
         .buttonStyle(MusicPressButtonStyle(scale: 0.99, opacity: 0.93))
         .accessibilityIdentifier(identifier ?? "powerampTrack-\(track.id)")
+    }
+
+    @ViewBuilder
+    private var coverView: some View {
+        let base = MusicCoverArtwork(
+            coverThumb: track.coverThumb,
+            localURL: track.localArtworkURL,
+            title: track.title,
+            placeholderLineWidth: 3,
+            maxPixelSize: 256
+        )
+        .frame(width: 48, height: 48)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+        if let heroID, let heroNamespace {
+            base
+                .matchedGeometryEffect(id: heroID, in: heroNamespace)
+                .opacity(heroArtworkHidden ? 0 : 1)
+        } else {
+            base
+        }
     }
 
     private var subtitleText: String {

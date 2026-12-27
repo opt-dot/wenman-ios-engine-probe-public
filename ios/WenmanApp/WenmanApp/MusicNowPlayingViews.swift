@@ -173,6 +173,8 @@ struct MusicNowPlayingView: View {
     @ObservedObject var player: AudioPlayerController
     let progress: AudioPlaybackProgress
     let artworkNamespace: Namespace.ID
+    let artworkHeroID: String
+    let artworkHeroIsSource: Bool
     let bottomInset: CGFloat
     let onClose: () -> Void
     @StateObject private var localStore = LocalAudioStore.shared
@@ -180,11 +182,24 @@ struct MusicNowPlayingView: View {
     @State private var showQueue = false
     @State private var showLyrics = false
     @State private var appeared = false
-    @State private var dragOffset: CGFloat = 0
-    /// 跟手位移同步到 State 驱动界面；GestureState 在手势被 ScrollView/系统取消时
-    /// 会自动归零，onChange 收到归零后把 State 也弹回，不会卡在半空。
-    @GestureState private var liveDragOffset: CGFloat = 0
-    @State private var gestureEnded = false
+
+    init(
+        player: AudioPlayerController,
+        progress: AudioPlaybackProgress,
+        artworkNamespace: Namespace.ID,
+        artworkHeroID: String = MusicHeroID.nowPlayingArtwork,
+        artworkHeroIsSource: Bool = true,
+        bottomInset: CGFloat,
+        onClose: @escaping () -> Void
+    ) {
+        self.player = player
+        self.progress = progress
+        self.artworkNamespace = artworkNamespace
+        self.artworkHeroID = artworkHeroID
+        self.artworkHeroIsSource = artworkHeroIsSource
+        self.bottomInset = bottomInset
+        self.onClose = onClose
+    }
 
     var body: some View {
         ZStack {
@@ -196,7 +211,6 @@ struct MusicNowPlayingView: View {
                 ScrollView {
                     VStack(spacing: 16) {
                         topBar
-                            .simultaneousGesture(dragGesture)
                         artwork(track)
                         titleBlock(track)
                             .opacity(appeared ? 1 : 0)
@@ -248,9 +262,6 @@ struct MusicNowPlayingView: View {
                     .padding(.top, 4)
                     .padding(.bottom, max(36 + bottomInset, 132))
                 }
-                // 拖封面下移时立刻锁住 ScrollView；否则 ScrollView 会抢走竖直手势，
-                // DragGesture 被取消后 onEnded 不触发，dragOffset 卡在半空。
-                .scrollDisabled(dragOffset > 0)
             } else {
                 VStack(spacing: 12) {
                     topBar
@@ -263,25 +274,8 @@ struct MusicNowPlayingView: View {
                 .padding(.horizontal, 20)
             }
         }
-        .offset(y: dragOffset)
-        .scaleEffect(
-            reduceMotion ? 1 : 1 - min(max(dragOffset, 0) / 1200, 0.06),
-            anchor: .top
-        )
         .preferredColorScheme(.dark)
         .statusBar(hidden: true)
-        .onChange(of: liveDragOffset) { newValue in
-            if newValue > 0 {
-                gestureEnded = false
-                dragOffset = newValue
-            } else if dragOffset > 0 && !gestureEnded {
-                // 手势被系统/ScrollView 取消时没有 onEnded；靠 GestureState
-                // 自动归零把已经下移的播放页弹回去。
-                withAnimation(reduceMotion ? nil : MusicMotion.spring) {
-                    dragOffset = 0
-                }
-            }
-        }
         .sheet(isPresented: $showQueue) {
             MusicQueueView(player: player)
         }
@@ -300,31 +294,6 @@ struct MusicNowPlayingView: View {
                 }
             }
         }
-        .onDisappear {
-            dragOffset = 0
-        }
-    }
-
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 18, coordinateSpace: .global)
-            .updating($liveDragOffset) { value, state, _ in
-                guard value.translation.height > 0 else { return }
-                state = value.translation.height
-            }
-            .onEnded { value in
-                gestureEnded = true
-                let offset = max(0, value.translation.height)
-                let shouldClose = offset > 100
-                    || value.predictedEndTranslation.height > 220
-                dragOffset = offset
-                if shouldClose {
-                    onClose()
-                } else {
-                    withAnimation(reduceMotion ? nil : MusicMotion.spring) {
-                        dragOffset = 0
-                    }
-                }
-            }
     }
 
     private var topBar: some View {
@@ -423,7 +392,6 @@ struct MusicNowPlayingView: View {
                         title: track.title,
                         maxPixelSize: 1024
                     )
-                    .id(track.id)
                     .transition(.opacity.combined(with: .scale(scale: 0.97)))
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -433,8 +401,9 @@ struct MusicNowPlayingView: View {
                 )
                 .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
                 .matchedGeometryEffect(
-                    id: MusicHeroID.nowPlayingArtwork,
-                    in: artworkNamespace
+                    id: artworkHeroID,
+                    in: artworkNamespace,
+                    isSource: artworkHeroIsSource
                 )
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -450,7 +419,6 @@ struct MusicNowPlayingView: View {
                 .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
         }
         .padding(.top, 4)
-        .simultaneousGesture(dragGesture)
     }
 
     private func titleBlock(_ track: MusicTrack) -> some View {
@@ -460,17 +428,19 @@ struct MusicNowPlayingView: View {
                 .foregroundStyle(.white)
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
+                .contentTransition(.opacity)
             Text(track.displayArtist)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.white.opacity(0.8))
                 .lineLimit(1)
+                .contentTransition(.opacity)
             Text(track.displayAlbum)
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.55))
                 .lineLimit(1)
+                .contentTransition(.opacity)
+            MusicNowPlayingBufferingHint(progress: progress)
         }
-        .id(track.id)
-        .transition(.opacity)
         .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
     }
 
@@ -610,6 +580,28 @@ struct MusicNowPlayingView: View {
     }
 }
 
+/// 单独观察缓冲状态：网络慢时明确显示“正在准备音频”，而不是让按钮看起来没反应。
+private struct MusicNowPlayingBufferingHint: View {
+    @ObservedObject var progress: AudioPlaybackProgress
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if progress.isBuffering {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .tint(.white.opacity(0.8))
+                    .scaleEffect(0.72)
+                Text("正在准备音频…")
+                    .font(.caption2)
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            .padding(.top, 2)
+            .transition(.opacity)
+            .animation(reduceMotion ? nil : MusicMotion.quick, value: progress.isBuffering)
+        }
+    }
+}
+
 /// 进度区域单独观察播放进度，避免把整张播放页每 0.5 秒重算一次。
 struct MusicNowPlayingProgressSection: View {
     @ObservedObject var player: AudioPlayerController
@@ -736,19 +728,88 @@ struct MusicQueueView: View {
                     ScrollView {
                         LazyVStack(spacing: 8) {
                             ForEach(Array(player.queue.enumerated()), id: \.offset) { index, track in
-                                HStack(spacing: 10) {
+                                HStack(spacing: 8) {
                                     Text(String(index + 1))
                                         .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                        .frame(width: 24)
-                                    MusicTrackRow(
-                                        track: track,
-                                        isCurrent: index == player.queueIndex,
-                                        isPlaying: player.isPlaying,
-                                        showAlbum: true
-                                    ) {
+                                        .foregroundStyle(
+                                            index == player.queueIndex
+                                                ? WenmanPalette.green
+                                                : Color.secondary
+                                        )
+                                        .frame(width: 22, alignment: .trailing)
+
+                                    Button {
                                         player.playFromQueue(at: index)
+                                    } label: {
+                                        HStack(spacing: 12) {
+                                            MusicCoverArtwork(
+                                                coverThumb: track.coverThumb,
+                                                localURL: track.localArtworkURL,
+                                                title: track.title,
+                                                placeholderLineWidth: 3,
+                                                maxPixelSize: 256
+                                            )
+                                            .frame(width: 48, height: 48)
+                                            .clipShape(
+                                                RoundedRectangle(
+                                                    cornerRadius: 9,
+                                                    style: .continuous
+                                                )
+                                            )
+
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(track.title)
+                                                    .font(
+                                                        .subheadline.weight(
+                                                            index == player.queueIndex
+                                                                ? .semibold
+                                                                : .regular
+                                                        )
+                                                    )
+                                                    .foregroundStyle(
+                                                        index == player.queueIndex
+                                                            ? WenmanPalette.green
+                                                            : Color.white
+                                                    )
+                                                    .lineLimit(1)
+                                                Text(
+                                                    "\(track.displayArtist) · \(track.displayAlbum)"
+                                                )
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                            }
+                                            Spacer(minLength: 8)
+                                            Text(MusicFormat.duration(track.durationSecs))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 9)
+                                        .background(
+                                            index == player.queueIndex
+                                                ? WenmanPalette.green.opacity(0.10)
+                                                : Color.white.opacity(0.055),
+                                            in: RoundedRectangle(
+                                                cornerRadius: 12,
+                                                style: .continuous
+                                            )
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(
+                                                cornerRadius: 12,
+                                                style: .continuous
+                                            )
+                                            .stroke(
+                                                index == player.queueIndex
+                                                    ? WenmanPalette.green.opacity(0.35)
+                                                    : Color.white.opacity(0.05),
+                                                lineWidth: 1
+                                            )
+                                        )
                                     }
+                                    .buttonStyle(MusicPressButtonStyle(scale: 0.985, opacity: 0.92))
+                                    .accessibilityIdentifier("musicQueueTrack-\(track.id)")
                                 }
                             }
                         }

@@ -239,10 +239,6 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     func previousTrack() {
         guard current != nil else { return }
-        if currentTime > 3 {
-            seek(to: 0)
-            return
-        }
         if queueIndex > 0 {
             queueIndex -= 1
             startCurrentTrack()
@@ -881,12 +877,26 @@ final class AudioPlayerController: NSObject, ObservableObject {
         nowPlayingArtworkKey = track.id
         nowPlayingArtwork = nil
         artworkTask?.cancel()
+        prefetchNeighborArtwork(around: track)
         artworkTask = Task { @MainActor [weak self] in
-            let image = await MusicArtworkLoader.shared.load(
+            async let smallImage = MusicArtworkLoader.shared.load(
                 coverThumb: track.coverThumb,
                 localURL: track.localArtworkURL,
-                maxPixel: 512
+                maxPixel: 512,
+                priority: .high
             )
+            async let largeImage = MusicArtworkLoader.shared.load(
+                coverThumb: track.coverThumb,
+                localURL: track.localArtworkURL,
+                maxPixel: 1024,
+                priority: .high
+            )
+            async let backdropImage = MusicArtworkLoader.shared.loadBackdrop(
+                coverThumb: track.coverThumb,
+                localURL: track.localArtworkURL,
+                priority: .high
+            )
+            let image = await smallImage
             guard let self, !Task.isCancelled, self.nowPlayingArtworkKey == track.id else {
                 return
             }
@@ -896,15 +906,38 @@ final class AudioPlayerController: NSObject, ObservableObject {
             }
 
             // 提前准备播放页的大封面和预模糊背景，避免打开播放页时在主线程/转场过程中解码。
-            _ = await MusicArtworkLoader.shared.load(
-                coverThumb: track.coverThumb,
-                localURL: track.localArtworkURL,
-                maxPixel: 1024
+            _ = await largeImage
+            _ = await backdropImage
+        }
+    }
+
+    /// 预取上一首/下一首的封面变体与模糊背景，切歌时封面直接命中缓存。
+    private func prefetchNeighborArtwork(around track: MusicTrack) {
+        guard queue.count > 1,
+            let index = queue.firstIndex(where: { $0.id == track.id })
+        else { return }
+        var indices = [index - 1, index + 1]
+        if repeatMode == .all, queue.count > 2 {
+            indices = indices.map { (($0 % queue.count) + queue.count) % queue.count }
+        }
+        for neighbor in indices where queue.indices.contains(neighbor) && neighbor != index {
+            let item = queue[neighbor]
+            MusicArtworkLoader.shared.prefetch(
+                coverThumb: item.coverThumb,
+                localURL: item.localArtworkURL,
+                maxPixel: 1024,
+                priority: .high
             )
-            guard !Task.isCancelled, self.nowPlayingArtworkKey == track.id else { return }
-            _ = await MusicArtworkLoader.shared.loadBackdrop(
-                coverThumb: track.coverThumb,
-                localURL: track.localArtworkURL
+            MusicArtworkLoader.shared.prefetch(
+                coverThumb: item.coverThumb,
+                localURL: item.localArtworkURL,
+                maxPixel: 512,
+                priority: .normal
+            )
+            MusicArtworkLoader.shared.prefetchBackdrop(
+                coverThumb: item.coverThumb,
+                localURL: item.localArtworkURL,
+                priority: .normal
             )
         }
     }

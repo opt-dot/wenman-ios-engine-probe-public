@@ -447,7 +447,9 @@ final class OnboardingModel: ObservableObject {
 
         isOffline = false
         errorText = nil
-        logEvent("startup begin")
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let buildVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+        logEvent("startup begin app=\(shortVersion) build=\(buildVersion)")
         _ = await ensureV5AuthKey()
         Task { await LocalAudioStore.shared.registerPendingRecords() }
         let willSearch = channels.isEmpty || channelModeHint == "search"
@@ -561,6 +563,7 @@ final class OnboardingModel: ObservableObject {
         await loadAudioLibraryIfNeeded()
         await loadAudioTracksIfNeeded()
         await RemoteVideoLibraryModel.shared.reload()
+        NotificationCenter.default.post(name: .v5LocalAiChanged, object: nil)
     }
 
     /// 首次同步期间 v5_tick 要下载大量封面原图；这里记录业务库中已落地的条目数，

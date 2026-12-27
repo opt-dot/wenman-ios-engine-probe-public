@@ -33,4 +33,8 @@ enum MusicHeroID {
     static func albumCover(_ albumId: String) -> String {
         "wenman.music.hero.album.\(albumId)"
     }
+
+    static func trackArtwork(_ trackId: String) -> String {
+        "wenman.music.hero.track.\(trackId)"
+    }
 }

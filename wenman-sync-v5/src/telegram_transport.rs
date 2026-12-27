@@ -17,6 +17,7 @@ use grammers_client::peer::Peer;
 use grammers_client::session::types::PeerRef;
 use grammers_client::{tl, Client};
 use std::collections::{BTreeMap, HashMap};
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -252,18 +253,16 @@ impl Transport for TelegramTransport {
                     }
                 })
                 .collect();
-            let path = std::env::temp_dir().join(format!(
-                "wenman-sync-v5-{}-{}",
-                crate::model::new_id(),
-                safe_name
-            ));
-            std::fs::write(&path, data).map_err(SyncError::from)?;
+            // Android 上 `std::env::temp_dir()` 默认指向不可写的临时目录
+            // （`/tmp`），大任务批次走 send_file 时会直接
+            // `io error: Permission denied (os error 13)`，让 outbox 卡死。
+            // 直接用内存 Cursor 上传，不再落临时文件。
+            let size = data.len();
+            let mut cursor = Cursor::new(data);
             let uploaded = client
-                .upload_file(&path)
+                .upload_stream(&mut cursor, size, safe_name)
                 .await
-                .map_err(|error| SyncError::transport(format!("upload file: {error}")));
-            let _ = std::fs::remove_file(&path);
-            let uploaded = uploaded?;
+                .map_err(|error| SyncError::transport(format!("upload stream: {error}")))?;
             let message = client
                 .send_message(peer, InputMessage::new().document(uploaded).text(caption))
                 .await

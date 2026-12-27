@@ -503,6 +503,43 @@ mod tests {
         assert_eq!(chapter_body["chapter"]["content"], "正文一");
         assert_eq!(chapter_body["projectId"], "p-1");
 
+        // 同步把章节/项目 updated_at 改掉后，合成消息号必须保持稳定；
+        // 否则 iOS 缓存的目录消息号会在下一次同步后全部查不到。
+        conn.execute(
+            "UPDATE ai_chapters SET updated_at = updated_at + 5 WHERE id = 'ch-1'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE ai_projects SET updated_at = updated_at + 7 WHERE id = 'p-1'",
+            [],
+        )
+        .unwrap();
+        let listed_after = list(&dir).unwrap();
+        let chapter_after = listed_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "chapter" && item["chapter_id"] == "ch-1")
+            .unwrap();
+        assert_eq!(
+            chapter_after["message_id"].as_i64(),
+            chapter_item["message_id"].as_i64(),
+            "章节 updated_at 变化不应更换合成消息号"
+        );
+        let manifest_after = listed_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == "manifest")
+            .unwrap();
+        assert_eq!(
+            manifest_after["message_id"].as_i64(),
+            manifest_item["message_id"].as_i64(),
+            "项目 updated_at 变化不应更换合成消息号"
+        );
+        assert!(fetch(&dir, chapter_message).is_ok());
+
         // 不存在的合成号报错，旧频道正数消息号不由本模块处理。
         assert!(fetch(&dir, -1).is_err());
         assert!(classify(42).is_none());

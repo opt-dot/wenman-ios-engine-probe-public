@@ -505,10 +505,9 @@ enum NovelRemotePersistence {
     }
 
     static var shelfListURL: URL {
-        // v5.1.1：项目/章节合成消息号改为稳定 key（不再带 updated_at），
-        // 换文件名强制重新 list 一次，避免旧缓存里的旧合成号继续触发
-        // “找不到 v5.1 AI 内容”。
-        rootDirectory.appendingPathComponent("shelf-list.v3.json")
+        // v5.1.2：v3 也可能是在 v5 同步落库途中写入的中间态，升级后
+        // 换文件名强制重新 list 一次；同时书架页每次出现和 v5 同步后都会刷新。
+        rootDirectory.appendingPathComponent("shelf-list.v4.json")
     }
 }
 
@@ -566,7 +565,7 @@ actor NovelRemoteCache {
             ["action": "ai_sync_fetch", "message_id": messageId],
             as: String.self
         )
-        if case .success(let text) = result, !text.isEmpty {
+        if case .success(let text) = result, !text.isEmpty, messageId >= 0 {
             writeMessage(text, id: messageId)
             rememberMessage(text, id: messageId)
         }
@@ -697,9 +696,9 @@ final class NovelRemoteShelfModel: ObservableObject {
         hasLoaded = true
     }
 
-    /// 首次启动或缓存为空时网络读取；有缓存后切换 Tab 不再扫频道。
+    /// 书架出现时总是刷新一次：先用磁盘缓存立即显示，但旧缓存可能
+    /// 停在升级前或 v5 同步中间态，不能阻止再向当前 v5 数据源要一次列表。
     func loadIfNeeded() async {
-        guard !hasLoaded else { return }
         await refresh()
     }
 
@@ -788,6 +787,9 @@ struct NovelShelfView: View {
         .background(Color.black.ignoresSafeArea())
         .task {
             await model.loadIfNeeded()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .v5LocalAiChanged)) { _ in
+            Task { await model.refresh() }
         }
         .fullScreenCover(item: $selectedProject) { project in
             NovelRemoteProjectDetailView(project: project)
@@ -1511,113 +1513,119 @@ struct NovelRemoteProjectDetailView: View {
 
 // MARK: - 文字阅读器
 
-private struct NovelRemoteReaderOffsetKey: PreferenceKey {
-    /// 用不可能出现的哨兵值当默认值：即使内容顶端在滚动坐标系里正好是 0，
-    /// 第一次布局也会触发 onPreferenceChange，从而记下顶部基准位置。
-    static var defaultValue: CGFloat = -1_000_000_000
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
-private struct NovelRemoteReaderContentHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
-    }
-}
-
 struct NovelRemoteReaderView: View {
     let launch: NovelRemoteReaderLaunch
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("wenman.ios.novel.reader.fontSize") private var fontSize: Double = 19
-    @AppStorage("wenman.ios.novel.reader.lineSpacing") private var lineSpacing: Double = 8
-
-    @State private var chapterIndex: Int
-    @State private var chapterStartPercent: Double
-    @State private var scrollPercent: Double
-    @State private var loaded: NovelRemoteLoadedChapter?
-    @State private var loadError: String?
-    @State private var isLoading = true
-    @State private var reloadNonce = 0
-    @State private var contentTop: CGFloat = 0
-    @State private var contentHeight: CGFloat = 0
-    @State private var scrollOriginTop: CGFloat?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var model: NovelReaderViewModel
+    @AppStorage(NovelReaderDefaults.fontSizeKey) private var fontSize: Double = 19
+    @AppStorage(NovelReaderDefaults.lineSpacingKey) private var lineSpacing: Double = 8
+    @AppStorage(NovelReaderDefaults.modeKey) private var modeRaw: String =
+        NovelReaderMode.vertical.rawValue
+    @AppStorage(NovelReaderDefaults.chineseFontKey) private var chineseFontID: String = "system"
+    @AppStorage(NovelReaderDefaults.latinFontKey) private var latinFontID: String = "timesNewRoman"
+    @State private var showToolbar = false
     @State private var showChapters = false
     @State private var showSettings = false
 
-    private static let scrollSpaceName = "wenmanNovelReaderScroll"
-    private static let headerID = "wenmanNovelReaderHeader"
-
     init(launch: NovelRemoteReaderLaunch) {
         self.launch = launch
-        let safeIndex = min(max(launch.startIndex, 0), max(launch.chapters.count - 1, 0))
-        let start = min(max(launch.startPercent.isFinite ? launch.startPercent : 0, 0), 1)
-        _chapterIndex = State(initialValue: safeIndex)
-        _chapterStartPercent = State(initialValue: start)
-        _scrollPercent = State(initialValue: start)
+        _model = StateObject(wrappedValue: NovelReaderViewModel(launch: launch))
     }
 
-    private var chapters: [NovelRemoteChapterRef] { launch.chapters }
-    private var chapterMessages: [String: NovelRemoteSyncItem] { launch.chapterMessages }
-    private var loadKey: String { "\(chapterIndex)-\(reloadNonce)" }
+    private var mode: NovelReaderMode {
+        NovelReaderMode(rawValue: modeRaw) ?? .vertical
+    }
+
+    private var options: NovelReaderOptions {
+        NovelReaderOptions(
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            chineseFontID: chineseFontID,
+            latinFontID: latinFontID,
+            mode: mode
+        )
+    }
+
+    private struct LayoutConfig: Hashable {
+        let fontSize: Double
+        let lineSpacing: Double
+        let chineseFontID: String
+        let latinFontID: String
+        let modeRaw: String
+        let width: Int
+        let height: Int
+    }
 
     var body: some View {
-        GeometryReader { viewport in
+        GeometryReader { geo in
+            // 正文区域尺寸在所有模式下都保持固定：工具栏是 overlay，显隐和翻页
+            // 都不会触发重排；分页尺寸也直接从这里来，翻页与绘制完全一致。
+            let textSize = CGSize(
+                width: max(geo.size.width - 44, 80),
+                height: max(geo.size.height - 82 - 124, 80)
+            )
+            let config = LayoutConfig(
+                fontSize: fontSize,
+                lineSpacing: lineSpacing,
+                chineseFontID: chineseFontID,
+                latinFontID: latinFontID,
+                modeRaw: modeRaw,
+                width: Int(geo.size.width.rounded()),
+                height: Int(geo.size.height.rounded())
+            )
             ZStack {
                 Color.black.ignoresSafeArea()
 
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            GeometryReader { geometry in
-                                Color.clear.preference(
-                                    key: NovelRemoteReaderOffsetKey.self,
-                                    value: geometry.frame(in: .named(Self.scrollSpaceName)).minY
-                                )
-                            }
-                            .frame(height: 0)
-                            readerContent
-                        }
+                if mode == .vertical {
+                    NovelVerticalReaderContent(
+                        model: model,
+                        options: options,
+                        viewportWidth: geo.size.width,
+                        viewportHeight: geo.size.height,
+                        onToggleToolbar: toggleToolbar
+                    )
+                } else {
+                    NovelPagedReaderContainer(
+                        model: model,
+                        pageTextSize: textSize,
+                        onToggleToolbar: toggleToolbar
+                    )
+                }
+
+                if model.loaded[model.chapterIndex] == nil {
+                    if let error = model.errors[model.chapterIndex] {
+                        firstLoadErrorView(error)
+                    } else {
+                        firstLoadingView
                     }
-                    .coordinateSpace(name: Self.scrollSpaceName)
-                    .onPreferenceChange(NovelRemoteReaderOffsetKey.self) { value in
-                        // 布局切换的瞬间可能先收到 PreferenceKey 的哨兵默认值，忽略它。
-                        guard value > -500_000_000 else { return }
-                        let origin = scrollOriginTop ?? value
-                        if scrollOriginTop == nil { scrollOriginTop = value }
-                        contentTop = value
-                        updateScrollPercent(
-                            viewportHeight: viewport.size.height,
-                            top: value,
-                            height: contentHeight,
-                            origin: origin
-                        )
-                    }
-                    .onPreferenceChange(NovelRemoteReaderContentHeightKey.self) { value in
-                        contentHeight = value
-                        updateScrollPercent(
-                            viewportHeight: viewport.size.height,
-                            top: contentTop,
-                            height: value,
-                            origin: scrollOriginTop
-                        )
-                    }
-                    .id(chapterIndex)
-                    .task(id: loadKey) {
-                        await loadChapter(index: chapterIndex, forceRefresh: reloadNonce > 0)
-                        guard !Task.isCancelled, loaded != nil else { return }
-                        try? await Task.sleep(nanoseconds: 80_000_000)
-                        guard !Task.isCancelled else { return }
-                        scrollToStart(using: proxy)
-                    }
+                } else if mode == .paged, model.pageList.isEmpty {
+                    firstLoadingView
                 }
 
                 VStack(spacing: 0) {
-                    readerTopBar
+                    if showToolbar {
+                        readerTopBar
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                     Spacer(minLength: 0)
-                    readerBottomBar
+                    if showToolbar {
+                        readerBottomBar
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                }
+                .animation(
+                    reduceMotion ? nil : .easeInOut(duration: 0.2),
+                    value: showToolbar
+                )
+            }
+            .task(id: config) {
+                let currentOptions = options
+                if !model.started {
+                    await model.start(options: currentOptions, pageSize: textSize)
+                } else {
+                    await model.updateConfiguration(options: currentOptions, pageSize: textSize)
                 }
             }
         }
@@ -1625,10 +1633,10 @@ struct NovelRemoteReaderView: View {
         .statusBar(hidden: true)
         .persistentSystemOverlays(.hidden)
         .onDisappear {
-            saveProgress()
+            model.saveProgress()
         }
         .onChange(of: scenePhase) { phase in
-            if phase != .active { saveProgress() }
+            if phase != .active { model.saveProgress() }
         }
         .sheet(isPresented: $showChapters) {
             chapterDrawer
@@ -1638,10 +1646,75 @@ struct NovelRemoteReaderView: View {
         }
     }
 
-    private var readerTopBar: some View {
-        HStack(spacing: 4) {
+    private var firstLoadingView: some View {
+        VStack(spacing: 12) {
+            ProgressView()
+                .tint(.white)
+            Text(firstLoadingText)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 16)
+        .background(
+            .ultraThinMaterial,
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+    }
+
+    private var firstLoadingText: String {
+        if model.chapters.indices.contains(model.chapterIndex) {
+            return "正在加载第 \(model.chapters[model.chapterIndex].no) 章…"
+        }
+        return "正在加载章节…"
+    }
+
+    private func firstLoadErrorView(_ message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 28, weight: .semibold))
+                .foregroundStyle(WenmanPalette.green.opacity(0.9))
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(Color.white.opacity(0.9))
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
             Button {
-                saveProgress()
+                Task { _ = await model.retryChapter(model.chapterIndex) }
+            } label: {
+                Text("重试")
+                    .font(.subheadline.bold())
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 28)
+                    .frame(height: 42)
+                    .background(WenmanPalette.green.opacity(0.78), in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(22)
+        .frame(maxWidth: 320)
+        .background(
+            .ultraThinMaterial,
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .padding(.horizontal, 24)
+    }
+
+    private func toggleToolbar() {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+            showToolbar.toggle()
+        }
+    }
+
+    private func selectMode(_ newMode: NovelReaderMode) {
+        guard modeRaw != newMode.rawValue else { return }
+        modeRaw = newMode.rawValue
+    }
+
+    private var readerTopBar: some View {
+        HStack(spacing: 2) {
+            Button {
+                model.saveProgress()
                 dismiss()
             } label: {
                 Image(systemName: "chevron.left")
@@ -1653,14 +1726,36 @@ struct NovelRemoteReaderView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("novelReaderBackButton")
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
 
             Text(launch.projectTitle)
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(Color.white.opacity(0.86))
                 .lineLimit(1)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 2)
+
+            Menu {
+                ForEach(NovelReaderMode.allCases) { option in
+                    Button {
+                        selectMode(option)
+                    } label: {
+                        if option == mode {
+                            Label(option.title, systemImage: "checkmark")
+                        } else {
+                            Text(option.title)
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: mode.icon)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityIdentifier("novelReaderModeButton")
+            .accessibilityLabel("阅读方式")
 
             Button {
                 showChapters = true
@@ -1692,28 +1787,375 @@ struct NovelRemoteReaderView: View {
     }
 
     private var readerBottomBar: some View {
+        NovelReaderBottomBar(
+            model: model,
+            relay: model.progressRelay,
+            onPrevious: {
+                let target = model.chapterIndex - 1
+                Task { await model.jump(to: target, percent: 0) }
+            },
+            onNext: {
+                let target = model.chapterIndex + 1
+                Task { await model.jump(to: target, percent: 0) }
+            }
+        )
+    }
+
+    private var chapterDrawer: some View {
+        NovelRemoteChapterDrawer(
+            chapters: model.chapters,
+            currentIndex: model.chapterIndex
+        ) { index in
+            Task { await model.jump(to: index, percent: 0) }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var settingsSheet: some View {
+        NovelRemoteReaderSettingsView(
+            fontSize: $fontSize,
+            lineSpacing: $lineSpacing,
+            modeRaw: $modeRaw,
+            chineseFontID: $chineseFontID,
+            latinFontID: $latinFontID
+        )
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+}
+
+// MARK: - 上下滚动连续章节
+
+private struct NovelChapterFrameKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// 章节 frame 只用于计算阅读位置，不需要触发 SwiftUI 重绘；放进引用盒子，
+/// 避免滚动时每帧改 @State 导致整章正文重新 diff。
+private final class NovelChapterFrameStore {
+    var frames: [Int: CGRect] = [:]
+}
+
+private struct NovelVerticalReaderContent: View {
+    @ObservedObject var model: NovelReaderViewModel
+    let options: NovelReaderOptions
+    let viewportWidth: CGFloat
+    let viewportHeight: CGFloat
+    let onToggleToolbar: () -> Void
+    @State private var frameStore = NovelChapterFrameStore()
+
+    private static let scrollSpaceName = "wenmanNovelReaderScroll"
+
+    private var typography: NovelReaderTypography.Options {
+        NovelReaderTypography.options(
+            fontSize: options.fontSize,
+            lineSpacing: options.lineSpacing,
+            chineseFontID: options.chineseFontID,
+            latinFontID: options.latinFontID
+        )
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    ForEach(model.order, id: \.self) { index in
+                        chapterSection(index)
+                    }
+                    chapterTailView
+                }
+                .padding(.horizontal, 22)
+                .padding(.top, 82)
+                .padding(.bottom, 124)
+            }
+            .coordinateSpace(name: Self.scrollSpaceName)
+            .onPreferenceChange(NovelChapterFrameKey.self) { frames in
+                frameStore.frames = frames
+                reportPosition()
+            }
+            .simultaneousGesture(
+                SpatialTapGesture()
+                    .onEnded { value in
+                        let x = value.location.x
+                        if x > viewportWidth * 0.32, x < viewportWidth * 0.68 {
+                            onToggleToolbar()
+                        }
+                    }
+            )
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    consumeScrollRequest(proxy)
+                }
+            }
+            .onChange(of: model.scrollRequest) { _ in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    consumeScrollRequest(proxy)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func chapterSection(_ index: Int) -> some View {
+        if let chapter = model.loaded[index] {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(launchProjectTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(WenmanPalette.green)
+                        .lineLimit(1)
+                    Text(
+                        NovelReaderTypography.swiftUI(
+                            chapter.heading,
+                            options: typography,
+                            bold: true,
+                            sizeDelta: 8
+                        )
+                    )
+                    .foregroundStyle(.white)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 24)
+
+                if chapter.paragraphs.isEmpty {
+                    Text("这一章还没有正文。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 24)
+                } else {
+                    ForEach(chapter.paragraphs.indices, id: \.self) { paragraphIndex in
+                        Text(
+                            NovelReaderTypography.swiftUI(
+                                chapter.paragraphs[paragraphIndex],
+                                options: typography
+                            )
+                        )
+                        .foregroundStyle(Color.white.opacity(0.9))
+                        .lineSpacing(CGFloat(options.lineSpacing))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, CGFloat(options.lineSpacing) + 10)
+                        .id("p-\(index)-\(paragraphIndex)")
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .id("chapter-\(index)")
+            .background(
+                GeometryReader { geometry in
+                    Color.clear.preference(
+                        key: NovelChapterFrameKey.self,
+                        value: [
+                            index: geometry.frame(in: .named(Self.scrollSpaceName))
+                        ]
+                    )
+                }
+            )
+        } else if let error = model.errors[index] {
+            VStack(spacing: 12) {
+                Text(error)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .multilineTextAlignment(.center)
+                Button {
+                    Task { _ = await model.retryChapter(index) }
+                } label: {
+                    Text("重试")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 26)
+                        .frame(height: 40)
+                        .background(WenmanPalette.green.opacity(0.75), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 48)
+        } else {
+            VStack(spacing: 10) {
+                ProgressView()
+                    .tint(.white)
+                Text("正在加载第 \(model.chapters[index].no) 章…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 48)
+        }
+    }
+
+    private var launchProjectTitle: String {
+        model.launch.projectTitle
+    }
+
+    @ViewBuilder
+    private var chapterTailView: some View {
+        if let last = model.order.last, last < model.chapters.count - 1 {
+            let next = last + 1
+            if let error = model.errors[next], model.loaded[next] == nil {
+                VStack(spacing: 12) {
+                    Text("下一章加载失败：\(error)")
+                        .font(.caption)
+                        .foregroundStyle(Color.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                    Button {
+                        Task { _ = await model.retryChapter(next) }
+                    } label: {
+                        Text("重试接续下一章")
+                            .font(.footnote.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 22)
+                            .frame(height: 38)
+                            .background(WenmanPalette.green.opacity(0.72), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 34)
+            } else if model.loaded[next] == nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("正在接续第 \(model.chapters[next].no) 章…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+            }
+        } else if let last = model.order.last, last == model.chapters.count - 1 {
+            Text("已经是最后一章了。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+        }
+    }
+
+    private func consumeScrollRequest(_ proxy: ScrollViewProxy) {
+        guard let request = model.scrollRequest,
+            model.loaded[request.chapter] != nil
+        else { return }
+        let target = targetID(for: request)
+        proxy.scrollTo(target, anchor: .top)
+    }
+
+    private func targetID(for request: NovelScrollRequest) -> String {
+        guard let chapter = model.loaded[request.chapter],
+            !chapter.paragraphs.isEmpty,
+            request.percent > 0.002
+        else { return "chapter-\(request.chapter)" }
+        let count = chapter.paragraphs.count
+        let index = min(
+            max(Int(request.percent * Double(count)), 0),
+            count - 1
+        )
+        return "p-\(request.chapter)-\(index)"
+    }
+
+    private func reportPosition() {
+        let chapterFrames = frameStore.frames
+        let ordered = model.order.filter { chapterFrames[$0] != nil }
+        guard !ordered.isEmpty else { return }
+        // 阅读锚点放在可视区域上方偏下一点：锚点越过哪一章的顶边，就算读到哪一章。
+        let anchor = min(viewportHeight * 0.18, 150)
+        var visible = ordered[0]
+        for index in ordered {
+            if let frame = chapterFrames[index], frame.minY <= anchor {
+                visible = index
+            }
+        }
+        let frame = chapterFrames[visible] ?? .zero
+        let value: Double
+        if frame.height <= viewportHeight {
+            value = frame.minY < 0 ? 1 : 0
+        } else {
+            let denominator = max(frame.height - viewportHeight, 1)
+            value = Double(min(max((anchor - frame.minY) / denominator, 0), 1))
+        }
+        model.verticalPositionDidChange(index: visible, percent: value)
+    }
+}
+
+// MARK: - 左右翻页
+
+private struct NovelPagedReaderContainer: View {
+    @ObservedObject var model: NovelReaderViewModel
+    let pageTextSize: CGSize
+    let onToggleToolbar: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        GeometryReader { geometry in
+            NovelPagedReaderView(
+                pages: model.pageList,
+                currentPageIndex: model.pageIndex,
+                revision: model.paginationRevision,
+                pageTextSize: pageTextSize,
+                contentProvider: { index in
+                    model.attributedString(for: index)
+                },
+                onPageChanged: { index in
+                    model.setPageIndexFromReader(index)
+                },
+                onStepRequest: { delta in
+                    model.stepPage(by: delta)
+                },
+                onToggleTools: onToggleToolbar,
+                reduceMotion: reduceMotion
+            )
+            .frame(width: pageTextSize.width, height: pageTextSize.height)
+            .position(
+                x: geometry.size.width / 2,
+                y: 82 + pageTextSize.height / 2
+            )
+        }
+    }
+}
+
+// MARK: - 底部进度与章节切换
+
+private struct NovelReaderBottomBar: View {
+    @ObservedObject var model: NovelReaderViewModel
+    @ObservedObject var relay: NovelReaderProgressRelay
+    let onPrevious: () -> Void
+    let onNext: () -> Void
+
+    private var chapterCounterText: String {
+        guard !model.chapters.isEmpty else { return "0 / 0" }
+        return "第 \(min(model.chapterIndex, model.chapters.count - 1) + 1) / \(model.chapters.count) 章"
+    }
+
+    var body: some View {
         VStack(spacing: 8) {
-            ProgressView(value: min(max(scrollPercent, 0), 1))
+            ProgressView(value: min(max(relay.percent, 0), 1))
                 .progressViewStyle(.linear)
                 .tint(WenmanPalette.green)
 
             HStack(spacing: 10) {
-                Button {
-                    goToPrevious()
-                } label: {
+                Button(action: onPrevious) {
                     Label("上一章", systemImage: "chevron.left")
                         .font(.footnote.weight(.semibold))
-                        .foregroundStyle(chapterIndex > 0 ? Color.white : Color.white.opacity(0.3))
+                        .foregroundStyle(
+                            model.chapterIndex > 0 ? Color.white : Color.white.opacity(0.3)
+                        )
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                         .frame(height: 38)
                         .background(
-                            Color.white.opacity(chapterIndex > 0 ? 0.08 : 0.04),
+                            Color.white.opacity(model.chapterIndex > 0 ? 0.08 : 0.04),
                             in: Capsule()
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(chapterIndex <= 0)
+                .disabled(model.chapterIndex <= 0)
                 .accessibilityIdentifier("novelReaderPreviousButton")
 
                 VStack(spacing: 2) {
@@ -1722,30 +2164,32 @@ struct NovelRemoteReaderView: View {
                         .foregroundStyle(Color.white.opacity(0.9))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                    Text("\(NovelRemoteFormat.percent(scrollPercent))%")
-                        .font(.caption2)
+                    Text("\(NovelRemoteFormat.percent(relay.percent))%")
+                        .font(.caption2.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
                 .frame(minWidth: 76)
 
-                Button {
-                    goToNext()
-                } label: {
+                Button(action: onNext) {
                     Label("下一章", systemImage: "chevron.right")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(
-                            chapterIndex < chapters.count - 1 ? Color.white : Color.white.opacity(0.3)
+                            model.chapterIndex < model.chapters.count - 1
+                                ? Color.white
+                                : Color.white.opacity(0.3)
                         )
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
                         .frame(height: 38)
                         .background(
-                            Color.white.opacity(chapterIndex < chapters.count - 1 ? 0.08 : 0.04),
+                            Color.white.opacity(
+                                model.chapterIndex < model.chapters.count - 1 ? 0.08 : 0.04
+                            ),
                             in: Capsule()
                         )
                 }
                 .buttonStyle(.plain)
-                .disabled(chapterIndex >= chapters.count - 1)
+                .disabled(model.chapterIndex >= model.chapters.count - 1)
                 .accessibilityIdentifier("novelReaderNextButton")
             }
         }
@@ -1753,264 +2197,6 @@ struct NovelRemoteReaderView: View {
         .padding(.top, 8)
         .padding(.bottom, 6)
         .background(.ultraThinMaterial)
-    }
-
-    private var chapterLoadingText: String {
-        guard chapters.indices.contains(chapterIndex) else { return "正在加载章节…" }
-        return "正在加载第 \(chapters[chapterIndex].no) 章…"
-    }
-
-    private var chapterCounterText: String {
-        guard !chapters.isEmpty else { return "0 / 0" }
-        return "第 \(min(chapterIndex, chapters.count - 1) + 1) / \(chapters.count) 章"
-    }
-
-    @ViewBuilder
-    private var readerContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if isLoading {
-                VStack(spacing: 12) {
-                    ProgressView()
-                        .tint(.white)
-                    Text(chapterLoadingText)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, minHeight: 320, alignment: .center)
-            } else if let loadError = loadError {
-                VStack(spacing: 14) {
-                    Image(systemName: "exclamationmark.triangle")
-                        .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(WenmanPalette.green.opacity(0.9))
-                    Text(loadError)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.white.opacity(0.9))
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(3)
-                    Button {
-                        retryLoad()
-                    } label: {
-                        Text("重试")
-                            .font(.subheadline.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 28)
-                            .frame(height: 42)
-                            .background(WenmanPalette.green.opacity(0.78), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .frame(maxWidth: .infinity, minHeight: 320, alignment: .center)
-                .padding(.horizontal, 8)
-            } else if let chapter = loaded {
-                chapterHeaderView(chapter)
-                if chapter.paragraphs.isEmpty {
-                    Text("这一章还没有正文。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 24)
-                } else {
-                    ForEach(chapter.paragraphs.indices, id: \.self) { index in
-                        Text(chapter.paragraphs[index])
-                            .font(.system(size: CGFloat(fontSize)))
-                            .lineSpacing(CGFloat(lineSpacing))
-                            .foregroundStyle(Color.white.opacity(0.9))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .id(index)
-                            .padding(.bottom, CGFloat(lineSpacing) + 10)
-                    }
-                }
-                chapterEndView()
-            } else {
-                Color.clear.frame(height: 320)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 22)
-        .padding(.top, 82)
-        .padding(.bottom, 124)
-        .background(
-            GeometryReader { geometry in
-                Color.clear.preference(
-                    key: NovelRemoteReaderContentHeightKey.self,
-                    value: geometry.size.height
-                )
-            }
-        )
-    }
-
-    private func chapterHeaderView(_ chapter: NovelRemoteLoadedChapter) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(launch.projectTitle)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(WenmanPalette.green)
-                .lineLimit(1)
-            Text(chapter.heading)
-                .font(.system(size: CGFloat(fontSize) + 8, weight: .bold))
-                .foregroundStyle(.white)
-                .lineSpacing(4)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.bottom, 24)
-        .id(Self.headerID)
-    }
-
-    private func chapterEndView() -> some View {
-        VStack(spacing: 12) {
-            Text("— 本章完 —")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if chapterIndex < chapters.count - 1 {
-                Button {
-                    goToNext()
-                } label: {
-                    Text("下一章")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 30)
-                        .frame(height: 42)
-                        .background(WenmanPalette.green.opacity(0.72), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            } else {
-                Text("已经是最后一章了。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 18)
-    }
-
-    private var chapterDrawer: some View {
-        NovelRemoteChapterDrawer(chapters: chapters, currentIndex: chapterIndex) { index in
-            goToChapter(index: index, startPercent: 0)
-        }
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
-    }
-
-    private var settingsSheet: some View {
-        NovelRemoteReaderSettingsView(fontSize: $fontSize, lineSpacing: $lineSpacing)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-    }
-
-    private func loadChapter(index: Int, forceRefresh: Bool) async {
-        guard chapters.indices.contains(index) else {
-            loaded = nil
-            loadError = "这本作品还没有可阅读的章节。"
-            isLoading = false
-            return
-        }
-        let chapter = chapters[index]
-        isLoading = true
-        loadError = nil
-        loaded = nil
-
-        guard let resolvedMessageId = chapter.messageId ?? chapterMessages[chapter.id]?.messageId else {
-            isLoading = false
-            loadError = "频道里没有这一章的正文，请返回书架下拉刷新后再试。"
-            return
-        }
-
-        let result = await NovelRemoteCache.shared.messageText(
-            messageId: resolvedMessageId,
-            forceRefresh: forceRefresh
-        )
-        guard !Task.isCancelled else { return }
-        switch result {
-        case .failure(let error):
-            loadError = NovelRemoteErrorText.friendly(error.message)
-            isLoading = false
-        case .success(let text):
-            guard let payload = NovelRemoteChapterParser.parse(text), let content = payload.content else {
-                loadError = "这一章的正文格式无法识别。"
-                isLoading = false
-                return
-            }
-            let manifestTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let payloadTitle = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let title = manifestTitle.isEmpty ? payloadTitle : manifestTitle
-            loaded = NovelRemoteLoadedChapter(
-                chapterId: chapter.id,
-                no: chapter.no,
-                heading: NovelRemoteChapterText.heading(no: chapter.no, title: title),
-                paragraphs: NovelRemoteChapterText.paragraphs(from: content)
-            )
-            isLoading = false
-        }
-    }
-
-    private func updateScrollPercent(
-        viewportHeight: CGFloat,
-        top: CGFloat,
-        height: CGFloat,
-        origin: CGFloat?
-    ) {
-        guard loaded != nil, height > 1, let origin = origin else { return }
-        let scrollable = height - max(viewportHeight, 1)
-        guard scrollable > 1 else {
-            if scrollPercent != 0 { scrollPercent = 0 }
-            return
-        }
-        let offset = max(top - origin, 0)
-        let value = min(max(Double(offset / scrollable), 0), 1)
-        if abs(value - scrollPercent) > 0.0005 {
-            scrollPercent = value
-        }
-    }
-
-    private func scrollToStart(using proxy: ScrollViewProxy) {
-        let percent = min(max(chapterStartPercent, 0), 1)
-        guard let chapter = loaded, !chapter.paragraphs.isEmpty, percent > 0.001 else {
-            proxy.scrollTo(Self.headerID, anchor: .top)
-            return
-        }
-        let count = chapter.paragraphs.count
-        let target = min(max(Int((percent * Double(max(count - 1, 0))).rounded()), 0), max(count - 1, 0))
-        proxy.scrollTo(target, anchor: .top)
-    }
-
-    private func goToChapter(index: Int, startPercent: Double) {
-        guard chapters.indices.contains(index), index != chapterIndex else { return }
-        saveProgress()
-        let clamped = min(max(startPercent.isFinite ? startPercent : 0, 0), 1)
-        chapterStartPercent = clamped
-        scrollPercent = clamped
-        contentTop = 0
-        contentHeight = 0
-        loaded = nil
-        loadError = nil
-        isLoading = true
-        reloadNonce = 0
-        chapterIndex = index
-    }
-
-    private func goToPrevious() {
-        goToChapter(index: chapterIndex - 1, startPercent: 0)
-    }
-
-    private func goToNext() {
-        goToChapter(index: chapterIndex + 1, startPercent: 0)
-    }
-
-    private func retryLoad() {
-        loadError = nil
-        isLoading = true
-        reloadNonce += 1
-    }
-
-    private func saveProgress() {
-        guard loaded != nil, chapters.indices.contains(chapterIndex) else { return }
-        let chapter = chapters[chapterIndex]
-        NovelRemoteProgressStore.save(
-            projectId: launch.projectId,
-            chapterId: chapter.id,
-            chapterNo: chapter.no,
-            percent: scrollPercent
-        )
     }
 }
 
@@ -2067,15 +2253,24 @@ struct NovelRemoteChapterDrawer: View {
                                                     : Color.white.opacity(0.55)
                                             )
                                             .frame(width: 34, alignment: .trailing)
-                                        Text(NovelRemoteChapterText.title(no: chapter.no, title: chapter.title))
-                                            .font(.subheadline.weight(index == currentIndex ? .semibold : .regular))
-                                            .foregroundStyle(
-                                                index == currentIndex
-                                                    ? WenmanPalette.green
-                                                    : Color.white.opacity(0.9)
+                                        Text(
+                                            NovelRemoteChapterText.title(
+                                                no: chapter.no,
+                                                title: chapter.title
                                             )
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
+                                        )
+                                        .font(
+                                            .subheadline.weight(
+                                                index == currentIndex ? .semibold : .regular
+                                            )
+                                        )
+                                        .foregroundStyle(
+                                            index == currentIndex
+                                                ? WenmanPalette.green
+                                                : Color.white.opacity(0.9)
+                                        )
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
                                         Spacer(minLength: 0)
                                         if index == currentIndex {
                                             Circle()
@@ -2118,7 +2313,23 @@ struct NovelRemoteChapterDrawer: View {
 struct NovelRemoteReaderSettingsView: View {
     @Binding var fontSize: Double
     @Binding var lineSpacing: Double
+    @Binding var modeRaw: String
+    @Binding var chineseFontID: String
+    @Binding var latinFontID: String
     @Environment(\.dismiss) private var dismiss
+
+    private var mode: NovelReaderMode {
+        NovelReaderMode(rawValue: modeRaw) ?? .vertical
+    }
+
+    private var typographyOptions: NovelReaderTypography.Options {
+        NovelReaderTypography.options(
+            fontSize: fontSize,
+            lineSpacing: lineSpacing,
+            chineseFontID: chineseFontID,
+            latinFontID: latinFontID
+        )
+    }
 
     var body: some View {
         ZStack {
@@ -2138,7 +2349,83 @@ struct NovelRemoteReaderSettingsView: View {
                         .buttonStyle(.plain)
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    section("阅读方式") {
+                        Picker("阅读方式", selection: $modeRaw) {
+                            ForEach(NovelReaderMode.allCases) { option in
+                                Text(option.title).tag(option.rawValue)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text(
+                            mode == .vertical
+                                ? "上下滚动，读到章尾自动接续下一章。点击正文中间可召唤/收起工具栏。"
+                                : "左右翻页（系统原生 UIPageViewController）。点击左右两侧翻页，点击中间召唤工具栏。"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    section("中文字体") {
+                        ForEach(NovelReaderFontCatalog.availableChinese) { option in
+                            Button {
+                                chineseFontID = option.id
+                            } label: {
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(option.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.white)
+                                        Text(option.note)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 8)
+                                    if chineseFontID == option.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(WenmanPalette.green)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 48)
+                                .background(
+                                    Color.white.opacity(
+                                        chineseFontID == option.id ? 0.10 : 0.05
+                                    ),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    section("数字 / 英文") {
+                        ForEach(NovelReaderFontCatalog.availableLatin) { option in
+                            Button {
+                                latinFontID = option.id
+                            } label: {
+                                HStack {
+                                    Text(option.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.white)
+                                    Spacer()
+                                    if latinFontID == option.id {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(WenmanPalette.green)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .frame(height: 42)
+                                .background(
+                                    Color.white.opacity(latinFontID == option.id ? 0.10 : 0.05),
+                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    section("字号") {
                         HStack {
                             Text("字号")
                                 .font(.subheadline.weight(.semibold))
@@ -2150,18 +2437,9 @@ struct NovelRemoteReaderSettingsView: View {
                         }
                         Slider(value: $fontSize, in: 14...32, step: 1)
                             .tint(WenmanPalette.green)
-                        HStack {
-                            Text("A")
-                                .font(.system(size: 13))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("A")
-                                .font(.system(size: 21))
-                                .foregroundStyle(.secondary)
-                        }
                     }
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    section("行距") {
                         HStack {
                             Text("行距")
                                 .font(.subheadline.weight(.semibold))
@@ -2175,11 +2453,15 @@ struct NovelRemoteReaderSettingsView: View {
                             .tint(WenmanPalette.green)
                     }
 
-                    Text("夜色温柔，故事正长。拖动滑块可以即时调整阅读时的字号与行距，设置会自动保存。")
-                        .font(.system(size: CGFloat(fontSize)))
+                    section("预览") {
+                        Text(
+                            NovelReaderTypography.swiftUI(
+                                "夜色温柔，故事正长。Chapter 12 · 2026，时光慢慢。",
+                                options: typographyOptions
+                            )
+                        )
                         .lineSpacing(CGFloat(lineSpacing))
                         .foregroundStyle(Color.white.opacity(0.9))
-                        .lineLimit(4)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
@@ -2187,18 +2469,34 @@ struct NovelRemoteReaderSettingsView: View {
                             Color.white.opacity(0.05),
                             in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                         )
+                    }
 
                     Button("恢复默认") {
                         fontSize = 19
                         lineSpacing = 8
+                        chineseFontID = "system"
+                        latinFontID = "timesNewRoman"
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .buttonStyle(.plain)
                 }
-                .padding(22)
+                .padding(20)
+                .padding(.bottom, 30)
             }
         }
         .preferredColorScheme(.dark)
+    }
+
+    private func section<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            content()
+        }
     }
 }
