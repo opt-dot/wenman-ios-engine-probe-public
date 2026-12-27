@@ -130,6 +130,7 @@ struct MusicCoverArtwork: View {
     let localURL: URL?
     let title: String
     var placeholderLineWidth: CGFloat = 6
+    var maxPixelSize: Int = 512
 
     var hasArtwork: Bool {
         if let coverThumb,
@@ -146,7 +147,8 @@ struct MusicCoverArtwork: View {
                 MusicArtworkView(
                     coverThumb: coverThumb,
                     localURL: localURL,
-                    title: title
+                    title: title,
+                    maxPixelSize: maxPixelSize
                 )
             } else {
                 MusicWaveformPlaceholder(lineWidth: placeholderLineWidth)
@@ -179,37 +181,33 @@ struct PowerampGridCell: View {
 
     var body: some View {
         Button(action: onTap) {
-            GeometryReader { geometry in
-                let side = max(0, min(geometry.size.width, geometry.size.height) - 12)
-                ZStack {
-                    if isCurrent {
-                        RoundedRectangle(cornerRadius: 26, style: .continuous)
-                            .fill(PowerampPalette.playingBackground)
-                    }
-                    artwork(side: side)
-                    VStack(alignment: .leading, spacing: 2) {
-                        textLine(
-                            title,
-                            font: .system(size: 15.5, weight: .bold),
-                            isTitle: true
-                        )
-                        if !subtitle.isEmpty {
-                            textLine(
-                                subtitle,
-                                font: .system(size: 12.5, weight: .regular),
-                                isTitle: false
-                            )
-                        }
-                    }
-                    .frame(
-                        maxWidth: .infinity,
-                        maxHeight: .infinity,
-                        alignment: .bottomLeading
-                    )
-                    .padding(.horizontal, 14)
-                    .padding(.bottom, 11)
+            ZStack {
+                if isCurrent {
+                    RoundedRectangle(cornerRadius: 26, style: .continuous)
+                        .fill(PowerampPalette.playingBackground)
                 }
-                .frame(width: geometry.size.width, height: geometry.size.height)
+                artwork
+                VStack(alignment: .leading, spacing: 2) {
+                    textLine(
+                        title,
+                        font: .system(size: 15.5, weight: .bold),
+                        isTitle: true
+                    )
+                    if !subtitle.isEmpty {
+                        textLine(
+                            subtitle,
+                            font: .system(size: 12.5, weight: .regular),
+                            isTitle: false
+                        )
+                    }
+                }
+                .frame(
+                    maxWidth: .infinity,
+                    maxHeight: .infinity,
+                    alignment: .bottomLeading
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 11)
             }
             .aspectRatio(1, contentMode: .fit)
             .contentShape(Rectangle())
@@ -219,20 +217,23 @@ struct PowerampGridCell: View {
     }
 
     @ViewBuilder
-    private func artwork(side: CGFloat) -> some View {
+    private var artwork: some View {
         let base = MusicCoverArtwork(
             coverThumb: coverThumb,
             localURL: localURL,
             title: title,
-            placeholderLineWidth: 6
+            placeholderLineWidth: 6,
+            maxPixelSize: 512
         )
-        .frame(width: side, height: side)
+        .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
         if let heroID, let heroNamespace {
-            base.matchedGeometryEffect(id: heroID, in: heroNamespace)
-        } else {
             base
+                .matchedGeometryEffect(id: heroID, in: heroNamespace)
+                .padding(6)
+        } else {
+            base.padding(6)
         }
     }
 
@@ -323,7 +324,8 @@ struct PowerampTrackRow: View {
                         coverThumb: track.coverThumb,
                         localURL: track.localArtworkURL,
                         title: track.title,
-                        placeholderLineWidth: 3
+                        placeholderLineWidth: 3,
+                        maxPixelSize: 256
                     )
                     .frame(width: 48, height: 48)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -461,7 +463,8 @@ struct PowerampGroupRow: View {
             coverThumb: group.coverThumb,
             localURL: group.localArtworkURL,
             title: group.title,
-            placeholderLineWidth: 4
+            placeholderLineWidth: 4,
+            maxPixelSize: 256
         )
         .frame(width: thumbSize, height: thumbSize)
 
