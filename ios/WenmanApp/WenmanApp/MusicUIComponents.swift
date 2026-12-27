@@ -454,50 +454,56 @@ struct MusicArtworkView: View {
     }
 
     var body: some View {
-        ZStack {
-            if let image {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                Color.black
-                Image(systemName: "music.note")
-                    .font(.system(size: 34, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.16))
+        // 用 Color.clear 当布局锚点：图片只作为 overlay 填满父视图给的尺寸，
+        // 不允许 `Image.scaledToFill()` 的原始长宽比反过来把卡片撑高。
+        Color.clear
+            .overlay {
+                ZStack {
+                    if let image {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Color.black
+                        Image(systemName: "music.note")
+                            .font(.system(size: 34, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.16))
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        }
-        .clipped()
-        .task(id: imageKey) {
-            if loadedKey == imageKey {
-                return
-            }
-            if let cached = MusicArtworkLoader.shared.cachedImage(
-                coverThumb: coverThumb,
-                localURL: localURL,
-                maxPixel: maxPixelSize
-            ) {
-                image = cached
+            .clipped()
+            .task(id: imageKey) {
+                if loadedKey == imageKey {
+                    return
+                }
+                if let cached = MusicArtworkLoader.shared.cachedImage(
+                    coverThumb: coverThumb,
+                    localURL: localURL,
+                    maxPixel: maxPixelSize
+                ) {
+                    image = cached
+                    loadedKey = imageKey
+                    return
+                }
+                image = nil
+                let loaded = await MusicArtworkLoader.shared.load(
+                    coverThumb: coverThumb,
+                    localURL: localURL,
+                    maxPixel: maxPixelSize
+                )
+                guard !Task.isCancelled else { return }
                 loadedKey = imageKey
-                return
-            }
-            image = nil
-            let loaded = await MusicArtworkLoader.shared.load(
-                coverThumb: coverThumb,
-                localURL: localURL,
-                maxPixel: maxPixelSize
-            )
-            guard !Task.isCancelled else { return }
-            loadedKey = imageKey
-            // 小尺寸缩略图在快速滚动时只做直接替换，避免几十张图同时追加
-            // SwiftUI 过渡事务把主线程拖慢；播放页大图仍保留渐显。
-            if UIAccessibility.isReduceMotionEnabled || maxPixelSize <= 512 {
-                image = loaded
-            } else {
-                withAnimation(MusicMotion.standard) {
+                // 小尺寸缩略图在快速滚动时只做直接替换，避免几十张图同时追加
+                // SwiftUI 过渡事务把主线程拖慢；播放页大图仍保留渐显。
+                if UIAccessibility.isReduceMotionEnabled || maxPixelSize <= 512 {
                     image = loaded
+                } else {
+                    withAnimation(MusicMotion.standard) {
+                        image = loaded
+                    }
                 }
             }
-        }
     }
 }
 
