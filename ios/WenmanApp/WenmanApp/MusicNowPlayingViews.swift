@@ -16,7 +16,8 @@ struct MiniPlayerBar: View {
                         MusicArtworkView(
                             coverThumb: track.coverThumb,
                             localURL: track.localArtworkURL,
-                            title: track.title
+                            title: track.title,
+                            maxPixelSize: 256
                         )
                         .frame(width: 42, height: 42)
                         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -396,7 +397,8 @@ struct MusicNowPlayingView: View {
             MusicArtworkView(
                 coverThumb: track.coverThumb,
                 localURL: track.localArtworkURL,
-                title: track.title
+                title: track.title,
+                maxPixelSize: 1024
             )
             .id(track.id)
             .transition(.opacity.combined(with: .scale(scale: 0.97)))
