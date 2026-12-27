@@ -2,6 +2,7 @@ import Foundation
 import SwiftUI
 import UIKit
 import CoreImage
+import ImageIO
 
 enum MusicLibrarySection: String, CaseIterable, Identifiable, Hashable {
     case albums
@@ -264,14 +265,44 @@ final class MusicArtworkLoader {
                 payload = String(payload[payload.index(after: comma)...])
             }
             if let data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) {
-                return UIImage(data: data)
+                return Self.downsampledImage(data: data, maxPixel: 1024)
             }
             return nil
         }
         if let localURL {
-            return UIImage(contentsOfFile: localURL.path)
+            return Self.downsampledImage(url: localURL, maxPixel: 1024)
         }
         return nil
+    }
+
+    private static func downsampledImage(data: Data, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        return thumbnail(from: source, maxPixel: maxPixel) ?? UIImage(data: data)
+    }
+
+    private static func downsampledImage(url: URL, maxPixel: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return UIImage(contentsOfFile: url.path)
+        }
+        return thumbnail(from: source, maxPixel: maxPixel)
+            ?? UIImage(contentsOfFile: url.path)
+    }
+
+    private static func thumbnail(from source: CGImageSource, maxPixel: Int) -> UIImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(
+            source,
+            0,
+            options as CFDictionary
+        ) else { return nil }
+        return UIImage(cgImage: image)
     }
 
     private func makeBlurredBackdrop(from image: UIImage) -> UIImage? {

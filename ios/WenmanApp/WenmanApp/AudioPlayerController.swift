@@ -200,10 +200,9 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     func resume() {
-        guard current != nil, player.currentItem != nil else {
-            if current != nil {
-                startCurrentTrack()
-            }
+        guard current != nil else { return }
+        guard player.currentItem != nil else {
+            startCurrentTrack(startAt: currentTime)
             return
         }
         if errorText != nil {
@@ -241,10 +240,14 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     func seek(to seconds: Double) {
-        guard player.currentItem != nil else { return }
         let upper = max(duration, 0)
         let target = min(max(seconds, 0), upper)
         currentTime = target
+        guard player.currentItem != nil else {
+            pendingSeekPosition = target
+            updateNowPlayingInfo(force: true)
+            return
+        }
         player.seek(
             to: CMTime(seconds: target, preferredTimescale: 600),
             toleranceBefore: .zero,

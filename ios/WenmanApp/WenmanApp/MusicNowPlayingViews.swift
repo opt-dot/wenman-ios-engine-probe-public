@@ -642,7 +642,7 @@ struct MusicQueueView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            MusicSpaceAmbientBackground(track: player.current)
             VStack(spacing: 0) {
                 HStack {
                     Button {

@@ -1197,7 +1197,10 @@ struct MusicGroupTracksView: View {
 
     var body: some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            MusicSpaceAmbientBackground(
+                ambientHex: group.artworkTrack?.ambientColor,
+                animationID: group.id
+            )
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
