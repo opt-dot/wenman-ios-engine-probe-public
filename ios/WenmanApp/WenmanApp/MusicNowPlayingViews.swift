@@ -193,11 +193,6 @@ struct MusicNowPlayingView: View {
                         topBar
                             .highPriorityGesture(dragGesture)
                         artwork(track)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                onClose()
-                            }
-                            .highPriorityGesture(dragGesture)
                         titleBlock(track)
                             .opacity(appeared ? 1 : 0)
                             .offset(y: appeared ? 0 : 8)
@@ -212,10 +207,6 @@ struct MusicNowPlayingView: View {
                         controls
                             .opacity(appeared ? 1 : 0)
                             .offset(y: appeared ? 0 : 12)
-                            .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
-                        auxiliaryButtons
-                            .opacity(appeared ? 1 : 0)
-                            .offset(y: appeared ? 0 : 14)
                             .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
                         if let error = player.errorText {
                             VStack(spacing: 8) {
@@ -401,27 +392,41 @@ struct MusicNowPlayingView: View {
     }
 
     private func artwork(_ track: MusicTrack) -> some View {
-        MusicArtworkView(
-            coverThumb: track.coverThumb,
-            localURL: track.localArtworkURL,
-            title: track.title
-        )
-        .id(track.id)
-        .transition(.opacity.combined(with: .scale(scale: 0.97)))
-        .aspectRatio(1, contentMode: .fit)
-        .frame(maxWidth: 330)
-        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(Color.white.opacity(0.13), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
-        .matchedGeometryEffect(
-            id: MusicHeroID.nowPlayingArtwork,
-            in: artworkNamespace
-        )
+        ZStack(alignment: .bottomTrailing) {
+            MusicArtworkView(
+                coverThumb: track.coverThumb,
+                localURL: track.localArtworkURL,
+                title: track.title
+            )
+            .id(track.id)
+            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: 330)
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .stroke(Color.white.opacity(0.13), lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
+            .matchedGeometryEffect(
+                id: MusicHeroID.nowPlayingArtwork,
+                in: artworkNamespace
+            )
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onClose()
+            }
+            .highPriorityGesture(dragGesture)
+            .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
+
+            artworkActionButtons(track)
+                .padding(.trailing, 12)
+                .padding(.bottom, 12)
+                .opacity(appeared ? 1 : 0)
+                .scaleEffect(appeared ? 1 : 0.9)
+                .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
+        }
         .padding(.top, 4)
-        .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
     }
 
     private func titleBlock(_ track: MusicTrack) -> some View {
@@ -497,62 +502,87 @@ struct MusicNowPlayingView: View {
         }
     }
 
-    private var auxiliaryButtons: some View {
-        HStack(spacing: 10) {
-            Button {
+    private func artworkActionButtons(_ track: MusicTrack) -> some View {
+        HStack(spacing: 8) {
+            circularActionButton(
+                systemName: "quote.bubble",
+                accessibilityLabel: "歌词",
+                identifier: "nowPlayingLyrics"
+            ) {
                 showLyrics = true
-            } label: {
-                Label("歌词", systemImage: "quote.bubble")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(Color.white.opacity(0.08), in: Capsule())
             }
-            .buttonStyle(MusicPressButtonStyle())
 
-            Button {
+            circularActionButton(
+                systemName: "text.line.first.and.arrowtriangle.forward",
+                accessibilityLabel: "队列 \(player.queue.count)",
+                identifier: "nowPlayingQueue"
+            ) {
                 showQueue = true
-            } label: {
-                Label("队列 \(player.queue.count)", systemImage: "text.line.first.and.arrowtriangle.forward")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 11)
-                    .background(Color.white.opacity(0.08), in: Capsule())
             }
-            .buttonStyle(MusicPressButtonStyle())
 
-            if let track = player.current {
-                if track.isLocal || localStore.isDownloaded(track) {
-                    Label("已离线", systemImage: "checkmark.circle")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(WenmanPalette.green.opacity(0.8))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(Color.white.opacity(0.06), in: Capsule())
-                } else {
-                    Button {
-                        Task {
-                            _ = await localStore.downloadRemoteTrack(track)
-                        }
-                    } label: {
-                        Label(
-                            localStore.isImporting ? "下载中" : "离线",
-                            systemImage: "arrow.down.circle"
-                        )
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.white.opacity(localStore.isImporting ? 0.45 : 0.85))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 11)
-                        .background(Color.white.opacity(0.08), in: Capsule())
-                    }
-                    .buttonStyle(MusicPressButtonStyle())
-                    .disabled(localStore.isImporting)
-                }
-            }
+            offlineActionButton(track)
         }
-        .padding(.top, 4)
+    }
+
+    private func circularActionButton(
+        systemName: String,
+        accessibilityLabel: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white.opacity(0.92))
+                .frame(width: 36, height: 36)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+        }
+        .buttonStyle(MusicPressButtonStyle(scale: 0.9, opacity: 0.85))
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityIdentifier(identifier)
+    }
+
+    @ViewBuilder
+    private func offlineActionButton(_ track: MusicTrack) -> some View {
+        if track.isLocal || localStore.isDownloaded(track) {
+            Image(systemName: "checkmark")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundStyle(WenmanPalette.green)
+                .frame(width: 36, height: 36)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                .accessibilityLabel("已离线")
+                .accessibilityIdentifier("nowPlayingOffline")
+        } else {
+            Button {
+                Task {
+                    _ = await localStore.downloadRemoteTrack(track)
+                }
+            } label: {
+                ZStack {
+                    if localStore.isImporting {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(0.72)
+                    } else {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                }
+                .frame(width: 36, height: 36)
+                .background(.ultraThinMaterial, in: Circle())
+                .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
+                .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+            }
+            .buttonStyle(MusicPressButtonStyle(scale: 0.9, opacity: 0.85))
+            .disabled(localStore.isImporting)
+            .accessibilityLabel(localStore.isImporting ? "下载中" : "离线")
+            .accessibilityIdentifier("nowPlayingOffline")
+        }
     }
 }
 
