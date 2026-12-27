@@ -250,7 +250,7 @@ struct MusicNowPlayingView: View {
                     }
                     .padding(.horizontal, 24)
                     .padding(.top, 4)
-                    .padding(.bottom, 36 + bottomInset)
+                    .padding(.bottom, max(36 + bottomInset, 132))
                 }
             } else {
                 VStack(spacing: 12) {
