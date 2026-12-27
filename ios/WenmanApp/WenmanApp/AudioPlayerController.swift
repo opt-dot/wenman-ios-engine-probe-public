@@ -13,9 +13,16 @@ final class AudioPlaybackProgress: ObservableObject {
 
 private struct PersistedPlaybackContext: Codable {
     let current: MusicTrack
-    let queue: [MusicTrack]
+    let queueIDs: [String]
     let queueIndex: Int
-    let originalQueue: [MusicTrack]
+    let originalQueueIDs: [String]
+}
+
+private struct PendingPlaybackQueue: Equatable {
+    let currentID: String
+    let queueIDs: [String]
+    let queueIndex: Int
+    let originalQueueIDs: [String]
 }
 
 private enum AudioPlaybackStorage {
@@ -60,6 +67,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     private let player = AVPlayer()
     private var originalQueue: [MusicTrack] = []
     private var isRestoringContext = false
+    private var pendingPlaybackQueue: PendingPlaybackQueue?
     private let persistenceQueue = DispatchQueue(
         label: "com.wenman.music.playback-persistence",
         qos: .utility
@@ -95,6 +103,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     // MARK: - Public controls
 
     func play(track: MusicTrack, queue: [MusicTrack]) {
+        pendingPlaybackQueue = nil
         let chosen = preferredVersion(for: track)
         var baseQueue = queue.map { entry in
             entry.id == track.id ? chosen : entry
@@ -129,6 +138,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
         }
         versionCatalog = groups
         refreshCurrentVersions()
+        resolvePendingPlaybackQueue(using: tracks)
     }
 
     func preferredVersion(for track: MusicTrack) -> MusicTrack {
@@ -281,6 +291,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     }
 
     func stop() {
+        pendingPlaybackQueue = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
         sourceTask?.cancel()
@@ -696,21 +707,21 @@ final class AudioPlayerController: NSObject, ObservableObject {
         if let data = UserDefaults.standard.data(forKey: AudioPlaybackStorage.contextKey),
             let context = try? JSONDecoder().decode(PersistedPlaybackContext.self, from: data)
         {
-            var restoredQueue = context.queue
-            if restoredQueue.isEmpty {
-                restoredQueue = [context.current]
-            } else if !restoredQueue.contains(where: { $0.id == context.current.id }) {
-                restoredQueue.insert(context.current, at: 0)
-            }
-            let restoredIndex =
-                restoredQueue.firstIndex(where: { $0.id == context.current.id }) ?? 0
-            queue = restoredQueue
-            originalQueue = context.originalQueue.isEmpty ? restoredQueue : context.originalQueue
-            queueIndex = restoredIndex
+            // 冷启动先只恢复当前曲目，队列只保存 ID，等曲库加载完成后再解析。
+            // 这样启动时不会在主线程解码包含封面大字段的整份队列。
+            queue = [context.current]
+            originalQueue = [context.current]
+            queueIndex = 0
             current = context.current
             duration = max(context.current.durationSecs, 0)
             currentTime = 0
             pendingSeekPosition = 0
+            pendingPlaybackQueue = PendingPlaybackQueue(
+                currentID: context.current.id,
+                queueIDs: context.queueIDs.isEmpty ? [context.current.id] : context.queueIDs,
+                queueIndex: context.queueIndex,
+                originalQueueIDs: context.originalQueueIDs
+            )
             refreshCurrentVersions()
             return
         }
@@ -731,13 +742,25 @@ final class AudioPlayerController: NSObject, ObservableObject {
     /// 保存上次曲目和专辑/队列上下文；位置只保留在当前会话内，不跨启动保存。
     private func persistPlaybackContext() {
         guard !isRestoringContext else { return }
-        let context = current.map {
-            PersistedPlaybackContext(
-                current: $0,
-                queue: queue,
-                queueIndex: queueIndex,
-                originalQueue: originalQueue
+        let context: PersistedPlaybackContext?
+        if let pendingPlaybackQueue, let current {
+            // 队列尚未解析完（或还没遇到曲库更新）时，保持原来保存的队列 ID，
+            // 避免把临时只有当前曲目的队列写回并丢掉上下文。
+            context = PersistedPlaybackContext(
+                current: current,
+                queueIDs: pendingPlaybackQueue.queueIDs,
+                queueIndex: pendingPlaybackQueue.queueIndex,
+                originalQueueIDs: pendingPlaybackQueue.originalQueueIDs
             )
+        } else {
+            context = current.map {
+                PersistedPlaybackContext(
+                    current: $0,
+                    queueIDs: queue.map(\.id),
+                    queueIndex: queueIndex,
+                    originalQueueIDs: originalQueue.map(\.id)
+                )
+            }
         }
         persistenceQueue.async {
             if let context {
@@ -748,6 +771,52 @@ final class AudioPlayerController: NSObject, ObservableObject {
                 UserDefaults.standard.removeObject(forKey: AudioPlaybackStorage.contextKey)
             }
         }
+    }
+
+    /// 曲库加载完成后，把保存的队列 ID 还原成完整曲目对象。
+    private func resolvePendingPlaybackQueue(using tracks: [MusicTrack]) {
+        guard let pending = pendingPlaybackQueue,
+            let snapshot = current,
+            snapshot.id == pending.currentID,
+            !tracks.isEmpty
+        else { return }
+
+        let byID = Dictionary(
+            tracks.map { ($0.id, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var restoredQueue = pending.queueIDs.compactMap { byID[$0] }
+        if restoredQueue.isEmpty {
+            restoredQueue = [snapshot]
+        } else if !restoredQueue.contains(where: { $0.id == snapshot.id }) {
+            let insertion = min(max(pending.queueIndex, 0), restoredQueue.count)
+            restoredQueue.insert(snapshot, at: insertion)
+        }
+
+        var restoredOriginal = pending.originalQueueIDs.compactMap { byID[$0] }
+        if restoredOriginal.isEmpty {
+            restoredOriginal = restoredQueue
+        } else if !restoredOriginal.contains(where: { $0.id == snapshot.id }) {
+            let insertion = min(max(pending.queueIndex, 0), restoredOriginal.count)
+            restoredOriginal.insert(snapshot, at: insertion)
+        }
+
+        let resolvedCurrent = restoredQueue.first(where: { $0.id == snapshot.id }) ?? snapshot
+        let resolvedIndex =
+            restoredQueue.firstIndex(where: { $0.id == snapshot.id }) ?? 0
+
+        isRestoringContext = true
+        queue = restoredQueue
+        originalQueue = restoredOriginal
+        queueIndex = resolvedIndex
+        current = resolvedCurrent
+        pendingPlaybackQueue = nil
+        if player.currentItem == nil {
+            duration = max(resolvedCurrent.durationSecs, 0)
+        }
+        isRestoringContext = false
+        refreshCurrentVersions()
+        persistPlaybackContext()
     }
 
     private func configureAudioSession() {
