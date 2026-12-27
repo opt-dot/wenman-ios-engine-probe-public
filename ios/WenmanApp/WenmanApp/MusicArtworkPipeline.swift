@@ -10,21 +10,15 @@ enum MusicArtworkPriority {
     case low
 }
 
-/// 音乐封面统一缓存层。
-///
-/// 旧实现只有内存 NSCache + 串行解码，曲库快速滚动时 512 变体会把 96MB 内存
-/// 缓存反复挤爆，回到前面又要重新解码 base64 / 大图。这里把封面处理拆成三层：
-/// 1. 内存图（NSCache，按显示尺寸 bucket 存解码后的 UIImage）；
-/// 2. 持久化磁盘变体（128 / 256 / 384 / 512 / 1024，按封面内容 hash 分目录）；
-/// 3. 原始封面（coverThumb base64 或本地原图），只在变体不存在时解码一次。
-/// 同一个 key 的并发请求会合并成一个 Task；当前播放页/目标封面走高优先级队列，
-/// 曲库缩略图走低优先级队列，互不阻塞。
-final class MusicArtworkLoader {
+/// 闊充箰灏侀潰缁熶竴缂撳瓨灞傘€?///
+/// 鏃у疄鐜板彧鏈夊唴瀛?NSCache + 涓茶瑙ｇ爜锛屾洸搴撳揩閫熸粴鍔ㄦ椂 512 鍙樹綋浼氭妸 96MB 鍐呭瓨
+/// 缂撳瓨鍙嶅鎸ょ垎锛屽洖鍒板墠闈㈠張瑕侀噸鏂拌В鐮?base64 / 澶у浘銆傝繖閲屾妸灏侀潰澶勭悊鎷嗘垚涓夊眰锛?/// 1. 鍐呭瓨鍥撅紙NSCache锛屾寜鏄剧ず灏哄 bucket 瀛樿В鐮佸悗鐨?UIImage锛夛紱
+/// 2. 鎸佷箙鍖栫鐩樺彉浣擄紙128 / 256 / 384 / 512 / 1024锛屾寜灏侀潰鍐呭 hash 鍒嗙洰褰曪級锛?/// 3. 鍘熷灏侀潰锛坈overThumb base64 鎴栨湰鍦板師鍥撅級锛屽彧鍦ㄥ彉浣撲笉瀛樺湪鏃惰В鐮佷竴娆°€?/// 鍚屼竴涓?key 鐨勫苟鍙戣姹備細鍚堝苟鎴愪竴涓?Task锛涘綋鍓嶆挱鏀鹃〉/鐩爣灏侀潰璧伴珮浼樺厛绾ч槦鍒楋紝
+/// 鏇插簱缂╃暐鍥捐蛋浣庝紭鍏堢骇闃熷垪锛屼簰涓嶉樆濉炪€?final class MusicArtworkLoader {
     static let shared = MusicArtworkLoader()
 
-    /// 预生成的尺寸档位。请求 300px 会落到 384px 档位，避免为每个显示尺寸
-    /// 各存一份几乎一样的文件。
-    static let variantPixels: [Int] = [128, 256, 384, 512, 1024]
+    /// 棰勭敓鎴愮殑灏哄妗ｄ綅銆傝姹?300px 浼氳惤鍒?384px 妗ｄ綅锛岄伩鍏嶄负姣忎釜鏄剧ず灏哄
+    /// 鍚勫瓨涓€浠藉嚑涔庝竴鏍风殑鏂囦欢銆?    static let variantPixels: [Int] = [128, 256, 384, 512, 1024]
 
     private let cache = NSCache<NSString, UIImage>()
     private let backdropCache = NSCache<NSString, UIImage>()
@@ -49,14 +43,12 @@ final class MusicArtworkLoader {
 
     private init() {
         cache.countLimit = 600
-        // 曲库 231 首 × 384px RGBA ≈ 136MB，这里给 144MB，让常用曲库能整库留在
-        // 内存里；极端情况下才逐出，逐出后磁盘变体也能立刻补上。
-        cache.totalCostLimit = 144 * 1024 * 1024
+        // 鏇插簱 231 棣?脳 384px RGBA 鈮?136MB锛岃繖閲岀粰 144MB锛岃甯哥敤鏇插簱鑳芥暣搴撶暀鍦?        // 鍐呭瓨閲岋紱鏋佺鎯呭喌涓嬫墠閫愬嚭锛岄€愬嚭鍚庣鐩樺彉浣撲篃鑳界珛鍒昏ˉ涓娿€?        cache.totalCostLimit = 144 * 1024 * 1024
         backdropCache.countLimit = 12
         backdropCache.totalCostLimit = 12 * 1024 * 1024
     }
 
-    // MARK: - 路径与 key
+    // MARK: - 璺緞涓?key
 
     private var variantsRoot: URL {
         let manager = FileManager.default
@@ -81,8 +73,7 @@ final class MusicArtworkLoader {
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// 供内存缓存 / 并发去重使用的轻量 key，不读取封面内容本身。
-    private func displayBaseKey(coverThumb: String?, localURL: URL?) -> String? {
+    /// 渚涘唴瀛樼紦瀛?/ 骞跺彂鍘婚噸浣跨敤鐨勮交閲?key锛屼笉璇诲彇灏侀潰鍐呭鏈韩銆?    private func displayBaseKey(coverThumb: String?, localURL: URL?) -> String? {
         if let coverThumb, !coverThumb.isEmpty {
             return "data:\(coverThumb.count):\(coverThumb.prefix(64)):\(coverThumb.suffix(48))"
         }
@@ -95,9 +86,7 @@ final class MusicArtworkLoader {
         return nil
     }
 
-    /// 内容 hash：coverThumb 按完整字符串，本地文件按路径 + 大小 + 修改时间。
-    /// 封面被替换时（哪怕文件路径不变）hash 也会变化，旧变体自然失效。
-    private func sourceIdentity(coverThumb: String?, localURL: URL?) -> String? {
+    /// 鍐呭 hash锛歝overThumb 鎸夊畬鏁村瓧绗︿覆锛屾湰鍦版枃浠舵寜璺緞 + 澶у皬 + 淇敼鏃堕棿銆?    /// 灏侀潰琚浛鎹㈡椂锛堝摢鎬曟枃浠惰矾寰勪笉鍙橈級hash 涔熶細鍙樺寲锛屾棫鍙樹綋鑷劧澶辨晥銆?    private func sourceIdentity(coverThumb: String?, localURL: URL?) -> String? {
         let input: String
         if let coverThumb, !coverThumb.isEmpty {
             input = "data:" + coverThumb
@@ -141,10 +130,9 @@ final class MusicArtworkLoader {
         "backdrop:\(base)" as NSString
     }
 
-    // MARK: - 公开读取 API
+    // MARK: - 鍏紑璇诲彇 API
 
-    /// 同步只查内存缓存（可在 View.init 里调用，不碰磁盘）。
-    func cachedImage(
+    /// 鍚屾鍙煡鍐呭瓨缂撳瓨锛堝彲鍦?View.init 閲岃皟鐢紝涓嶇纾佺洏锛夈€?    func cachedImage(
         coverThumb: String?,
         localURL: URL?,
         maxPixel: Int = 512
@@ -199,8 +187,7 @@ final class MusicArtworkLoader {
         return image
     }
 
-    /// 仅做后台预热，不关心返回值；同一 key 的并发请求由 load 合并。
-    func prefetch(
+    /// 浠呭仛鍚庡彴棰勭儹锛屼笉鍏冲績杩斿洖鍊硷紱鍚屼竴 key 鐨勫苟鍙戣姹傜敱 load 鍚堝苟銆?    func prefetch(
         coverThumb: String?,
         localURL: URL?,
         maxPixel: Int,
@@ -281,10 +268,9 @@ final class MusicArtworkLoader {
         }
     }
 
-    // MARK: - 入库 / 维护管线
+    // MARK: - 鍏ュ簱 / 缁存姢绠＄嚎
 
-    /// 新导入或下载的封面立即生成全部档位；本地文件路径和 coverThumb 都支持。
-    func prepareAllVariants(coverThumb: String?, localURL: URL?) async {
+    /// 鏂板鍏ユ垨涓嬭浇鐨勫皝闈㈢珛鍗崇敓鎴愬叏閮ㄦ。浣嶏紱鏈湴鏂囦欢璺緞鍜?coverThumb 閮芥敮鎸併€?    func prepareAllVariants(coverThumb: String?, localURL: URL?) async {
         guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else { return }
         let buckets = Self.variantPixels
         let directory = variantDirectory(sourceID: sourceID)
@@ -317,8 +303,7 @@ final class MusicArtworkLoader {
                     let url = self.variantURL(sourceID: sourceID, bucket: bucket)
                     try? data.write(to: url, options: .atomic)
                 }
-                // 顺手把模糊背景也算好，播放页首次打开时无需再等。
-                let backdropFile = self.backdropURL(sourceID: sourceID)
+                // 椤烘墜鎶婃ā绯婅儗鏅篃绠楀ソ锛屾挱鏀鹃〉棣栨鎵撳紑鏃舵棤闇€鍐嶇瓑銆?                let backdropFile = self.backdropURL(sourceID: sourceID)
                 if !FileManager.default.fileExists(atPath: backdropFile.path) {
                     let sourceImage = self.decodeSource(
                         coverThumb: coverThumb,
@@ -336,9 +321,7 @@ final class MusicArtworkLoader {
         }
     }
 
-    /// 曲库加载后低频回填现有封面：256/384/512 三档即可覆盖列表、网格与专辑。
-    /// 1024 留给播放页按需生成，避免启动时一次性解码 231 张大图。
-    func startBackfill(tracks: [MusicTrack]) {
+    /// 鏇插簱鍔犺浇鍚庝綆棰戝洖濉幇鏈夊皝闈細256/384/512 涓夋。鍗冲彲瑕嗙洊鍒楄〃銆佺綉鏍间笌涓撹緫銆?    /// 1024 鐣欑粰鎾斁椤垫寜闇€鐢熸垚锛岄伩鍏嶅惎鍔ㄦ椂涓€娆℃€цВ鐮?231 寮犲ぇ鍥俱€?    func startBackfill(tracks: [MusicTrack]) {
         var sources: [(String?, URL?, String)] = []
         var seen = Set<String>()
         for track in tracks {
@@ -398,8 +381,7 @@ final class MusicArtworkLoader {
         }
     }
 
-    /// 删除本地曲目/换封面时调用（在删除原文件之前调用，才能算出旧 hash）。
-    func invalidate(localURL: URL, coverThumb: String? = nil) {
+    /// 鍒犻櫎鏈湴鏇茬洰/鎹㈠皝闈㈡椂璋冪敤锛堝湪鍒犻櫎鍘熸枃浠朵箣鍓嶈皟鐢紝鎵嶈兘绠楀嚭鏃?hash锛夈€?    func invalidate(localURL: URL, coverThumb: String? = nil) {
         guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else { return }
         try? FileManager.default.removeItem(at: variantDirectory(sourceID: sourceID))
         if let base = displayBaseKey(coverThumb: coverThumb, localURL: localURL) {
@@ -477,8 +459,7 @@ final class MusicArtworkLoader {
                         removed.insert(file.url)
                     }
                 }
-                // 清掉已经空了的 hash 目录。
-                if let dirs = try? manager.contentsOfDirectory(
+                // 娓呮帀宸茬粡绌轰簡鐨?hash 鐩綍銆?                if let dirs = try? manager.contentsOfDirectory(
                     at: root,
                     includingPropertiesForKeys: [.isDirectoryKey],
                     options: [.skipsHiddenFiles]
@@ -495,7 +476,7 @@ final class MusicArtworkLoader {
         }
     }
 
-    // MARK: - 实际解码
+    // MARK: - 瀹為檯瑙ｇ爜
 
     private func performLoad(
         coverThumb: String?,
@@ -516,8 +497,7 @@ final class MusicArtworkLoader {
                     return
                 }
                 if let diskImage = UIImage(contentsOfFile: diskURL.path) {
-                    // 触摸访问时间，供磁盘 LRU 清理参考。
-                    try? FileManager.default.setAttributes(
+                    // 瑙︽懜璁块棶鏃堕棿锛屼緵纾佺洏 LRU 娓呯悊鍙傝€冦€?                    try? FileManager.default.setAttributes(
                         [.modificationDate: Date()],
                         ofItemAtPath: diskURL.path
                     )
@@ -638,10 +618,7 @@ final class MusicArtworkLoader {
     }
 
     private func makeBlurredBackdrop(from image: UIImage) -> UIImage? {
-        // 与播放页现行视觉一致：先等比铺满，再放大 1.3 倍、做 58pt 的模糊。
-        // 这里在 160×346 的小图上预渲染等价的模糊，显示时再放大到全屏，
-        // 避免 SwiftUI 在每一帧对全屏大图做实时高斯模糊。
-        let targetSize = CGSize(width: 160, height: 346)
+        // 涓庢挱鏀鹃〉鐜拌瑙嗚涓€鑷达細鍏堢瓑姣旈摵婊★紝鍐嶆斁澶?1.3 鍊嶃€佸仛 58pt 鐨勬ā绯娿€?        // 杩欓噷鍦?160脳346 鐨勫皬鍥句笂棰勬覆鏌撶瓑浠风殑妯＄硦锛屾樉绀烘椂鍐嶆斁澶у埌鍏ㄥ睆锛?        // 閬垮厤 SwiftUI 鍦ㄦ瘡涓€甯у鍏ㄥ睆澶у浘鍋氬疄鏃堕珮鏂ā绯娿€?        let targetSize = CGSize(width: 160, height: 346)
         let visualScale: CGFloat = 1.3
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
@@ -683,7 +660,7 @@ private extension MusicArtworkPriority {
     var taskPriority: TaskPriority {
         switch self {
         case .high: return .userInitiated
-        case .normal: return .medium
+        case .normal: return .default
         case .low: return .utility
         }
     }
