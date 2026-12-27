@@ -1,5 +1,6 @@
 import SwiftUI
 import QuartzCore
+import Combine
 
 enum MusicDebugFlags {
     /// 仅通过 `--wenman-fps-hud` 启动参数显示；正常安装不启用。
@@ -13,7 +14,6 @@ final class MusicFPSMonitor: NSObject, ObservableObject {
     private var displayLink: CADisplayLink?
     private var frameCount = 0
     private var windowStart: CFTimeInterval = 0
-    private var lastTimestamp: CFTimeInterval = 0
     private var recent: [Double] = []
 
     override init() {
@@ -29,7 +29,6 @@ final class MusicFPSMonitor: NSObject, ObservableObject {
 
     @objc private func tick(_ link: CADisplayLink) {
         let timestamp = link.timestamp
-        lastTimestamp = timestamp
         frameCount += 1
         if windowStart == 0 {
             windowStart = timestamp
