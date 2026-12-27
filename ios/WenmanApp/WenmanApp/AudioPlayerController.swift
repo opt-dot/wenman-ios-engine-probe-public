@@ -60,6 +60,10 @@ final class AudioPlayerController: NSObject, ObservableObject {
     private let player = AVPlayer()
     private var originalQueue: [MusicTrack] = []
     private var isRestoringContext = false
+    private let persistenceQueue = DispatchQueue(
+        label: "com.wenman.music.playback-persistence",
+        qos: .utility
+    )
     private var sourceTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var sourceToken = UUID()
@@ -724,18 +728,22 @@ final class AudioPlayerController: NSObject, ObservableObject {
     /// 保存上次曲目和专辑/队列上下文；位置只保留在当前会话内，不跨启动保存。
     private func persistPlaybackContext() {
         guard !isRestoringContext else { return }
-        guard let current else {
-            UserDefaults.standard.removeObject(forKey: AudioPlaybackStorage.contextKey)
-            return
+        let context = current.map {
+            PersistedPlaybackContext(
+                current: $0,
+                queue: queue,
+                queueIndex: queueIndex,
+                originalQueue: originalQueue
+            )
         }
-        let context = PersistedPlaybackContext(
-            current: current,
-            queue: queue,
-            queueIndex: queueIndex,
-            originalQueue: originalQueue
-        )
-        if let data = try? JSONEncoder().encode(context) {
-            UserDefaults.standard.set(data, forKey: AudioPlaybackStorage.contextKey)
+        persistenceQueue.async {
+            if let context {
+                if let data = try? JSONEncoder().encode(context) {
+                    UserDefaults.standard.set(data, forKey: AudioPlaybackStorage.contextKey)
+                }
+            } else {
+                UserDefaults.standard.removeObject(forKey: AudioPlaybackStorage.contextKey)
+            }
         }
     }
 

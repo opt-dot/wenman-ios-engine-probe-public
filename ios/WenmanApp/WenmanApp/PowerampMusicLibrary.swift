@@ -363,10 +363,12 @@ struct PowerampTrackRow: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .background(
-                isCurrent ? Color.white.opacity(0.09) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
+            .background {
+                if isCurrent {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.white.opacity(0.09))
+                }
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(MusicPressButtonStyle(scale: 0.99, opacity: 0.93))
@@ -380,11 +382,10 @@ struct PowerampTrackRow: View {
     }
 
     private var formatLabel: String? {
-        guard let format = track.format?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-            !format.isEmpty
-        else { return nil }
-        return format.lowercased()
+        guard let rawFormat = track.format else { return nil }
+        let format = rawFormat.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !format.isEmpty else { return nil }
+        return format
     }
 
     private var primaryMetadata: String {

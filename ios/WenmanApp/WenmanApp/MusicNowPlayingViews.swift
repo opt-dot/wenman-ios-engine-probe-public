@@ -165,7 +165,7 @@ struct MusicDockProgressBar: View {
 
 struct MusicNowPlayingView: View {
     @ObservedObject var player: AudioPlayerController
-    @ObservedObject var progress: AudioPlaybackProgress
+    let progress: AudioPlaybackProgress
     let artworkNamespace: Namespace.ID
     let bottomInset: CGFloat
     let onClose: () -> Void
@@ -173,8 +173,6 @@ struct MusicNowPlayingView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showQueue = false
     @State private var showLyrics = false
-    @State private var isScrubbing = false
-    @State private var scrubTime = 0.0
     @State private var appeared = false
     @State private var dragOffset: CGFloat = 0
 
@@ -199,7 +197,10 @@ struct MusicNowPlayingView: View {
                             .opacity(appeared ? 1 : 0)
                             .offset(y: appeared ? 0 : 8)
                             .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
-                        progressSection
+                        MusicNowPlayingProgressSection(
+                            player: player,
+                            progress: progress
+                        )
                             .opacity(appeared ? 1 : 0)
                             .offset(y: appeared ? 0 : 10)
                             .animation(reduceMotion ? nil : MusicMotion.gentleSpring, value: appeared)
@@ -439,43 +440,6 @@ struct MusicNowPlayingView: View {
         .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
     }
 
-    private var progressSection: some View {
-        VStack(spacing: 2) {
-            let total = max(progress.duration, 1)
-            Slider(
-                value: Binding(
-                    get: {
-                        min(isScrubbing ? scrubTime : progress.currentTime, total)
-                    },
-                    set: { scrubTime = $0 }
-                ),
-                in: 0...total,
-                onEditingChanged: { editing in
-                    if editing {
-                        scrubTime = progress.currentTime
-                        isScrubbing = true
-                    } else {
-                        isScrubbing = false
-                        player.seek(to: scrubTime)
-                    }
-                }
-            )
-            .tint(WenmanPalette.green)
-            .disabled(player.current == nil)
-            HStack {
-                Text(
-                    MusicFormat.duration(isScrubbing ? scrubTime : progress.currentTime)
-                )
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-                Spacer()
-                Text(MusicFormat.duration(progress.duration))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-        }
-    }
-
     private var controls: some View {
         HStack(spacing: 26) {
             Button {
@@ -501,36 +465,7 @@ struct MusicNowPlayingView: View {
             .buttonStyle(MusicPressButtonStyle(scale: 0.88, opacity: 0.82))
             .accessibilityLabel("上一首")
 
-            Button {
-                player.togglePlayPause()
-            } label: {
-                ZStack {
-                    Circle()
-                        .fill(WenmanPalette.green)
-                        .frame(width: 68, height: 68)
-                        .shadow(color: WenmanPalette.green.opacity(0.28), radius: 14, y: 6)
-                    if progress.isBuffering {
-                        ProgressView()
-                            .tint(.black)
-                            .transition(.opacity)
-                    } else if player.isPlaying {
-                        Image(systemName: "pause.fill")
-                            .font(.system(size: 27, weight: .bold))
-                            .foregroundStyle(.black)
-                            .transition(.scale(scale: 0.6).combined(with: .opacity))
-                    } else {
-                        Image(systemName: "play.fill")
-                            .font(.system(size: 27, weight: .bold))
-                            .foregroundStyle(.black)
-                            .offset(x: 2)
-                            .transition(.scale(scale: 0.6).combined(with: .opacity))
-                    }
-                }
-                .animation(reduceMotion ? nil : MusicMotion.press, value: progress.isBuffering)
-                .animation(reduceMotion ? nil : MusicMotion.press, value: player.isPlaying)
-            }
-            .buttonStyle(MusicPressButtonStyle(scale: 0.94, opacity: 0.9))
-            .accessibilityIdentifier("nowPlayingPlayPause")
+            MusicNowPlayingPlayPauseButton(player: player, progress: progress)
 
             Button {
                 player.nextTrack()
@@ -613,6 +548,91 @@ struct MusicNowPlayingView: View {
             }
         }
         .padding(.top, 4)
+    }
+}
+
+/// 进度区域单独观察播放进度，避免把整张播放页每 0.5 秒重算一次。
+struct MusicNowPlayingProgressSection: View {
+    @ObservedObject var player: AudioPlayerController
+    @ObservedObject var progress: AudioPlaybackProgress
+    @State private var isScrubbing = false
+    @State private var scrubTime = 0.0
+
+    var body: some View {
+        VStack(spacing: 2) {
+            let total = max(progress.duration, 1)
+            Slider(
+                value: Binding(
+                    get: {
+                        min(isScrubbing ? scrubTime : progress.currentTime, total)
+                    },
+                    set: { scrubTime = $0 }
+                ),
+                in: 0...total,
+                onEditingChanged: { editing in
+                    if editing {
+                        scrubTime = progress.currentTime
+                        isScrubbing = true
+                    } else {
+                        isScrubbing = false
+                        player.seek(to: scrubTime)
+                    }
+                }
+            )
+            .tint(WenmanPalette.green)
+            .disabled(player.current == nil)
+
+            HStack {
+                Text(
+                    MusicFormat.duration(isScrubbing ? scrubTime : progress.currentTime)
+                )
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                Spacer()
+                Text(MusicFormat.duration(progress.duration))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct MusicNowPlayingPlayPauseButton: View {
+    @ObservedObject var player: AudioPlayerController
+    @ObservedObject var progress: AudioPlaybackProgress
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Button {
+            player.togglePlayPause()
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(WenmanPalette.green)
+                    .frame(width: 68, height: 68)
+                    .shadow(color: WenmanPalette.green.opacity(0.28), radius: 14, y: 6)
+                if progress.isBuffering {
+                    ProgressView()
+                        .tint(.black)
+                        .transition(.opacity)
+                } else if player.isPlaying {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 27, weight: .bold))
+                        .foregroundStyle(.black)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                } else {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 27, weight: .bold))
+                        .foregroundStyle(.black)
+                        .offset(x: 2)
+                        .transition(.scale(scale: 0.6).combined(with: .opacity))
+                }
+            }
+            .animation(reduceMotion ? nil : MusicMotion.press, value: progress.isBuffering)
+            .animation(reduceMotion ? nil : MusicMotion.press, value: player.isPlaying)
+        }
+        .buttonStyle(MusicPressButtonStyle(scale: 0.94, opacity: 0.9))
+        .accessibilityIdentifier("nowPlayingPlayPause")
     }
 }
 

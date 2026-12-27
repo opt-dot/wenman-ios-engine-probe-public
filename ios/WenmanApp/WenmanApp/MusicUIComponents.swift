@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import CoreImage
 
 enum MusicLibrarySection: String, CaseIterable, Identifiable, Hashable {
     case albums
@@ -185,10 +186,13 @@ final class MusicArtworkLoader {
     static let shared = MusicArtworkLoader()
 
     private let cache = NSCache<NSString, UIImage>()
+    private let backdropCache = NSCache<NSString, UIImage>()
     private let queue = DispatchQueue(label: "com.wenman.music.artwork", qos: .utility)
+    private let ciContext = CIContext()
 
     private init() {
         cache.countLimit = 160
+        backdropCache.countLimit = 8
     }
 
     private func cacheKey(coverThumb: String?, localURL: URL?) -> NSString? {
@@ -216,24 +220,95 @@ final class MusicArtworkLoader {
         }
         return await withCheckedContinuation { continuation in
             queue.async {
-                var image: UIImage?
-                if let coverThumb, !coverThumb.isEmpty {
-                    var payload = coverThumb
-                    if let comma = payload.firstIndex(of: ",") {
-                        payload = String(payload[payload.index(after: comma)...])
-                    }
-                    if let data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) {
-                        image = UIImage(data: data)
-                    }
-                } else if let localURL {
-                    image = UIImage(contentsOfFile: localURL.path)
-                }
+                let image = self.decodeImage(coverThumb: coverThumb, localURL: localURL)
                 if let image {
                     self.cache.setObject(image, forKey: key)
                 }
                 continuation.resume(returning: image)
             }
         }
+    }
+
+    /// 返回已经预模糊的低分辨率背景图，避免播放页每帧对全屏图实时做高斯模糊。
+    func cachedBackdrop(coverThumb: String?, localURL: URL?) -> UIImage? {
+        guard let key = cacheKey(coverThumb: coverThumb, localURL: localURL) else {
+            return nil
+        }
+        return backdropCache.object(forKey: "backdrop:\(key)" as NSString)
+    }
+
+    func loadBackdrop(coverThumb: String?, localURL: URL?) async -> UIImage? {
+        guard let key = cacheKey(coverThumb: coverThumb, localURL: localURL) else {
+            return nil
+        }
+        let backdropKey = "backdrop:\(key)" as NSString
+        if let cached = backdropCache.object(forKey: backdropKey) {
+            return cached
+        }
+        return await withCheckedContinuation { continuation in
+            queue.async {
+                let source = self.decodeImage(coverThumb: coverThumb, localURL: localURL)
+                let backdrop = source.flatMap { self.makeBlurredBackdrop(from: $0) }
+                if let backdrop {
+                    self.backdropCache.setObject(backdrop, forKey: backdropKey)
+                }
+                continuation.resume(returning: backdrop)
+            }
+        }
+    }
+
+    private func decodeImage(coverThumb: String?, localURL: URL?) -> UIImage? {
+        if let coverThumb, !coverThumb.isEmpty {
+            var payload = coverThumb
+            if let comma = payload.firstIndex(of: ",") {
+                payload = String(payload[payload.index(after: comma)...])
+            }
+            if let data = Data(base64Encoded: payload, options: .ignoreUnknownCharacters) {
+                return UIImage(data: data)
+            }
+            return nil
+        }
+        if let localURL {
+            return UIImage(contentsOfFile: localURL.path)
+        }
+        return nil
+    }
+
+    private func makeBlurredBackdrop(from image: UIImage) -> UIImage? {
+        let targetSize = CGSize(width: 160, height: 320)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let rendered = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
+            guard image.size.width > 0, image.size.height > 0 else { return }
+            let scale = max(
+                targetSize.width / image.size.width,
+                targetSize.height / image.size.height
+            )
+            let drawSize = CGSize(
+                width: image.size.width * scale,
+                height: image.size.height * scale
+            )
+            let origin = CGPoint(
+                x: (targetSize.width - drawSize.width) / 2,
+                y: (targetSize.height - drawSize.height) / 2
+            )
+            image.draw(in: CGRect(origin: origin, size: drawSize))
+        }
+        guard let input = CIImage(image: rendered),
+            let blur = CIFilter(name: "CIGaussianBlur")
+        else {
+            return rendered
+        }
+        let extent = input.extent
+        blur.setValue(input.clampedToExtent(), forKey: kCIInputImageKey)
+        blur.setValue(24.0, forKey: kCIInputRadiusKey)
+        guard let output = blur.outputImage?.cropped(to: extent),
+            let cgImage = ciContext.createCGImage(output, from: extent)
+        else {
+            return rendered
+        }
+        return UIImage(cgImage: cgImage)
     }
 }
 

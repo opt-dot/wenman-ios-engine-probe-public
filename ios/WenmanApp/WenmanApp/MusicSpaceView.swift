@@ -39,7 +39,7 @@ struct MusicSpaceBackdrop: View {
     init(track: MusicTrack?) {
         self.track = track
         let cached = track.flatMap {
-            MusicArtworkLoader.shared.cachedImage(
+            MusicArtworkLoader.shared.cachedBackdrop(
                 coverThumb: $0.coverThumb,
                 localURL: $0.localArtworkURL
             )
@@ -56,8 +56,6 @@ struct MusicSpaceBackdrop: View {
                         .resizable()
                         .scaledToFill()
                         .frame(width: proxy.size.width, height: proxy.size.height)
-                        .blur(radius: 58)
-                        .scaleEffect(1.3)
                         .opacity(0.72)
                 }
                 if track != nil {
@@ -89,14 +87,14 @@ struct MusicSpaceBackdrop: View {
             image = nil
             return
         }
-        if let cached = MusicArtworkLoader.shared.cachedImage(
+        if let cached = MusicArtworkLoader.shared.cachedBackdrop(
             coverThumb: track.coverThumb,
             localURL: track.localArtworkURL
         ) {
             image = cached
             return
         }
-        let loaded = await MusicArtworkLoader.shared.load(
+        let loaded = await MusicArtworkLoader.shared.loadBackdrop(
             coverThumb: track.coverThumb,
             localURL: track.localArtworkURL
         )
