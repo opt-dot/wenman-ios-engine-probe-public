@@ -4,8 +4,11 @@
 //! 正文”写的，缓存与阅读器都以 `message_id` 为句柄。为避免重写整套 UI，这里把
 //! v5.1 SQLite 真源（`ai_projects` / `ai_chapters`）投影成同样的消息形态：
 //!
-//! - `list` 返回的项目/章节/封面条目带**确定性负 message_id**（由 id + updated_at
-//!   哈希得到，内容变化时 id 变化，自动绕过旧磁盘缓存）；
+//! - `list` 返回的项目/章节/封面条目带**确定性负 message_id**。项目/章节的
+//!   id 只由业务 id 派生，**不随 updated_at 改变**：前端缓存的书架列表和
+//!   打开的 manifest 之间不会因为一次同步把章节号变成“查不到”；
+//! - 章节正文/目录的时效性由 iOS 侧对负消息号跳过磁盘缓存、每次向本地
+//!   SQLite 取最新正文保证（SQLite 投影不是网络请求，代价极低）；
 //! - `fetch(message_id<0)` 按同样的算法反查，返回 manifest / chapter / cover 的 JSON
 //!   正文（与旧频道消息正文格式一致）；
 //! - 旧 AI 频道仍只读保留：当 SQLite 里还没有任何项目时，`ai_sync_list` 回退旧频道。
@@ -39,15 +42,12 @@ fn negative_id(offset: u32, key: &str) -> i32 {
     -(value as i32)
 }
 
-fn manifest_id(project_id: &str, updated_at: i64) -> i32 {
-    negative_id(0, &format!("m|{project_id}|{updated_at}"))
+fn manifest_id(project_id: &str) -> i32 {
+    negative_id(0, &format!("m|{project_id}"))
 }
 
-fn chapter_id(project_id: &str, chapter_id: &str, updated_at: i64) -> i32 {
-    negative_id(
-        CHAPTER_OFFSET,
-        &format!("c|{project_id}|{chapter_id}|{updated_at}"),
-    )
+fn chapter_id(project_id: &str, chapter_id: &str) -> i32 {
+    negative_id(CHAPTER_OFFSET, &format!("c|{project_id}|{chapter_id}"))
 }
 
 fn cover_id(project_id: &str, updated_at: i64, cover: &str) -> i32 {
@@ -253,6 +253,9 @@ fn manifest_text(
                 "no": chapter.no,
                 "title": chapter.title,
                 "hash": chapter.updated_at.to_string(),
+                // 目录里直接带章节的合成消息号：iOS 详情页即使拿着旧书架
+                // 列表，也能从刚取到的最新 manifest 打开新章节/更新后的章节。
+                "messageId": chapter_id(&project.id, &chapter.id),
                 "summary": chapter.summary.clone().unwrap_or_default(),
                 "createdAt": chapter.created_at,
             })
@@ -350,7 +353,7 @@ pub(crate) fn list(data_dir: &Path) -> Result<Value, String> {
         }
         let updated = project.updated_at.max(0);
         items.push(item(
-            manifest_id(&project.id, updated),
+            manifest_id(&project.id),
             "manifest",
             project,
             None,
@@ -368,7 +371,7 @@ pub(crate) fn list(data_dir: &Path) -> Result<Value, String> {
         for chapter in active_chapters(&chapters, &project.id, &tombstones) {
             let chapter_updated = chapter.updated_at.max(0);
             items.push(item(
-                chapter_id(&project.id, &chapter.id, chapter_updated),
+                chapter_id(&project.id, &chapter.id),
                 "chapter",
                 project,
                 Some(chapter),
@@ -394,7 +397,7 @@ pub(crate) fn fetch(data_dir: &Path, message_id: i32) -> Result<String, String> 
         let updated = project.updated_at.max(0);
         match kind {
             MessageKind::Manifest => {
-                if manifest_id(&project.id, updated) == message_id {
+                if manifest_id(&project.id) == message_id {
                     return Ok(manifest_text(project, &chapters, &tombstones));
                 }
             }
@@ -407,9 +410,7 @@ pub(crate) fn fetch(data_dir: &Path, message_id: i32) -> Result<String, String> 
             }
             MessageKind::Chapter => {
                 for chapter in active_chapters(&chapters, &project.id, &tombstones) {
-                    if chapter_id(&project.id, &chapter.id, chapter.updated_at.max(0))
-                        == message_id
-                    {
+                    if chapter_id(&project.id, &chapter.id) == message_id {
                         return Ok(chapter_text(chapter));
                     }
                 }
@@ -477,6 +478,15 @@ mod tests {
         assert_eq!(manifest["id"], "p-1");
         assert_eq!(manifest["chapterIndex"].as_array().unwrap().len(), 2);
         assert_eq!(manifest["chapterIndex"][0]["id"], "ch-1");
+        let listed_chapter = items
+            .iter()
+            .find(|item| item["kind"] == "chapter" && item["chapter_id"] == "ch-1")
+            .unwrap();
+        assert_eq!(
+            manifest["chapterIndex"][0]["messageId"].as_i64(),
+            listed_chapter["message_id"].as_i64(),
+            "manifest 目录必须携带与 list 一致的章节合成消息号"
+        );
         assert_eq!(manifest["readingPos"]["chapterNo"], 2);
         assert_eq!(manifest["deletedChapters"][0]["id"], "old-ch");
 
