@@ -155,7 +155,6 @@ struct MusicSpaceDock: View {
         .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
         .shadow(color: Color.black.opacity(0.45), radius: 18, y: 10)
         .animation(reduceMotion ? nil : MusicMotion.spring, value: showsMiniPlayer)
-        .accessibilityIdentifier("musicSpaceDock")
     }
 }
 

@@ -176,12 +176,6 @@ struct MusicHomeView: View {
         .sheet(item: $selectedGroup) { group in
             MusicGroupTracksView(group: group, player: player)
         }
-        .simultaneousGesture(
-            MagnificationGesture()
-                .onEnded { value in
-                    handlePinch(value)
-                }
-        )
     }
 
     private var libraryLayout: MusicLibraryLayout {
@@ -193,7 +187,18 @@ struct MusicHomeView: View {
         player.updatePlaybackResolutionCatalog(playbackResolutionTracks)
     }
 
+    private var layoutMagnificationGesture: some Gesture {
+        MagnificationGesture()
+            .onEnded { value in
+                handlePinch(value)
+            }
+    }
+
     private func handlePinch(_ magnification: CGFloat) {
+        UserDefaults.standard.set(
+            Double(magnification),
+            forKey: "wenman.debug.lastPinchMagnification"
+        )
         let next: MusicLibraryLayout
         if magnification < 0.93 {
             next = libraryLayout.denser
@@ -225,6 +230,7 @@ struct MusicHomeView: View {
             }
             .id(activeCategory?.rawValue ?? "library-root")
             .scrollDismissesKeyboard(.interactively)
+            .simultaneousGesture(layoutMagnificationGesture)
         }
     }
 
@@ -940,6 +946,7 @@ struct MusicHomeView: View {
                     .padding(.bottom, 180)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                .simultaneousGesture(layoutMagnificationGesture)
             }
         }
     }

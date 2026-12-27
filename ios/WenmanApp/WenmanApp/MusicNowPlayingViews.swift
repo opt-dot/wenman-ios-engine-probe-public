@@ -35,7 +35,7 @@ struct MiniPlayerBar: View {
                                     .foregroundStyle(.red.opacity(0.9))
                                     .lineLimit(1)
                             } else {
-                                Text(track.displayArtist)
+                                Text(miniPlayerSubtitle(for: track))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -62,8 +62,13 @@ struct MiniPlayerBar: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .accessibilityIdentifier("miniPlayer")
         }
+    }
+
+    private func miniPlayerSubtitle(for track: MusicTrack) -> String {
+        let album = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !album.isEmpty, album != "未知专辑" else { return track.displayArtist }
+        return "\(track.displayArtist) · \(album)"
     }
 }
 
