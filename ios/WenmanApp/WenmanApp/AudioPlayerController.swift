@@ -74,6 +74,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     )
     private var sourceTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
+    private var artworkTask: Task<Void, Never>?
     private var sourceToken = UUID()
     private var currentItem: AVPlayerItem?
     private var statusObservation: NSKeyValueObservation?
@@ -302,6 +303,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         sourceTask = nil
         lyricsTask?.cancel()
         lyricsTask = nil
+        artworkTask?.cancel()
+        artworkTask = nil
         clearItemObservers()
         current = nil
         queue = []
@@ -675,8 +678,11 @@ final class AudioPlayerController: NSObject, ObservableObject {
         if recentTracks.count > 30 {
             recentTracks.removeLast(recentTracks.count - 30)
         }
-        if let data = try? JSONEncoder().encode(recentTracks) {
-            UserDefaults.standard.set(data, forKey: "wenman.audio.recent.v1")
+        let snapshot = recentTracks
+        persistenceQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: "wenman.audio.recent.v1")
+            }
         }
     }
 
@@ -727,6 +733,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
                 originalQueueIDs: context.originalQueueIDs
             )
             refreshCurrentVersions()
+            prepareNowPlayingArtwork(for: context.current)
             return
         }
 
@@ -740,6 +747,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
             currentTime = 0
             pendingSeekPosition = 0
             refreshCurrentVersions()
+            prepareNowPlayingArtwork(for: last)
         }
     }
 
@@ -871,21 +879,33 @@ final class AudioPlayerController: NSObject, ObservableObject {
     private func prepareNowPlayingArtwork(for track: MusicTrack) {
         guard nowPlayingArtworkKey != track.id else { return }
         nowPlayingArtworkKey = track.id
-        var image: UIImage?
-        if let localArtworkURL = track.localArtworkURL {
-            image = UIImage(contentsOfFile: localArtworkURL.path)
-        } else if let coverThumb = track.coverThumb,
-            let comma = coverThumb.firstIndex(of: ",")
-        {
-            let base64 = String(coverThumb[coverThumb.index(after: comma)...])
-            if let data = Data(base64Encoded: base64) {
-                image = UIImage(data: data)
+        nowPlayingArtwork = nil
+        artworkTask?.cancel()
+        artworkTask = Task { @MainActor [weak self] in
+            let image = await MusicArtworkLoader.shared.load(
+                coverThumb: track.coverThumb,
+                localURL: track.localArtworkURL,
+                maxPixel: 512
+            )
+            guard let self, !Task.isCancelled, self.nowPlayingArtworkKey == track.id else {
+                return
             }
-        }
-        if let image {
-            nowPlayingArtwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
-        } else {
-            nowPlayingArtwork = nil
+            if let image {
+                self.nowPlayingArtwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+                self.updateNowPlayingInfo(force: true)
+            }
+
+            // 提前准备播放页的大封面和预模糊背景，避免打开播放页时在主线程/转场过程中解码。
+            _ = await MusicArtworkLoader.shared.load(
+                coverThumb: track.coverThumb,
+                localURL: track.localArtworkURL,
+                maxPixel: 1024
+            )
+            guard !Task.isCancelled, self.nowPlayingArtworkKey == track.id else { return }
+            _ = await MusicArtworkLoader.shared.loadBackdrop(
+                coverThumb: track.coverThumb,
+                localURL: track.localArtworkURL
+            )
         }
     }
 
