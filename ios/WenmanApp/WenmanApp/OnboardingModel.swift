@@ -92,6 +92,9 @@ final class OnboardingModel: ObservableObject {
     @Published var audioLoadError: String?
     @Published var audioTracksLoaded = false
     @Published var audioTracksError: String?
+    /// 音频列表版本号：每次 audioAlbumList / audioTrackList 被替换时递增，
+    /// MusicHomeView 只在它变化时重建 MusicLibrarySnapshot。
+    @Published private(set) var audioRevision = 0
     @Published var syncSummary: OnboardingSyncSummary?
     @Published var v5SyncNote: String?
     @Published var v5Status: V5SyncStatus?
@@ -528,14 +531,17 @@ final class OnboardingModel: ObservableObject {
         )
         switch result {
         case .success(let value):
-            v5SyncNote =
+            let note =
                 "v5.1 已同步：发送 \(value.outboxSent ?? 0)，应用 \(value.tasksApplied ?? 0)"
+            // 同一段文案重复赋值也会触发 @Published → 全 App 观察者重算；内容没变就不写。
+            if v5SyncNote != note { v5SyncNote = note }
             logEvent(
                 "v5 tick ok notices=\(value.noticesIngested ?? 0) outbox=\(value.outboxSent ?? 0) created=\(value.tasksCreated ?? 0) applied=\(value.tasksApplied ?? 0)"
             )
             return .success(value)
         case .failure(let error):
-            v5SyncNote = "v5.1 同步失败：\(error.message)"
+            let note = "v5.1 同步失败：\(error.message)"
+            if v5SyncNote != note { v5SyncNote = note }
             logEvent("v5 tick failed: \(error.message)")
             return .failure(error)
         }
@@ -556,14 +562,67 @@ final class OnboardingModel: ObservableObject {
     }
 
     /// 仅从本地业务库刷新列表；不触发网络（v5 tick 成功后调用）。
+    ///
+    /// 先用一次 `v5_revisions`（SQLite 聚合，开销极小）取 audio/library/video/ai
+    /// 四个域的 revision，只重载 / 发布 / 通知真正变化的域。没变化时直接返回：
+    /// 不重置 audioLoaded/audioTracksLoaded、不写任何 @Published、不发通知。
     func reloadFromV5LocalStore() async {
-        await loadLibraryWorks()
-        audioLoaded = false
-        audioTracksLoaded = false
-        await loadAudioLibraryIfNeeded()
-        await loadAudioTracksIfNeeded()
-        await RemoteVideoLibraryModel.shared.reload()
-        NotificationCenter.default.post(name: .v5LocalAiChanged, object: nil)
+        let started = Date()
+        var reloaded: [String] = []
+        let result = await TelegramEngineClient.call(
+            ["action": "v5_revisions"],
+            as: V5Revisions.self
+        )
+        let revisions: V5Revisions?
+        if case .success(let value) = result {
+            revisions = value
+        } else {
+            revisions = nil
+        }
+
+        // 取不到 revision 时保守处理：照旧刷新一次，但不动版本号，下次还会再校验。
+        let libraryChanged = revisions.map { $0.library != V5RevisionStore.shared.library } ?? true
+        if libraryChanged {
+            if await loadLibraryWorks() {
+                if let revisions { V5RevisionStore.shared.setLibrary(revisions.library) }
+                reloaded.append("library")
+            }
+        }
+
+        let audioChanged = revisions.map { $0.audio != V5RevisionStore.shared.audio } ?? true
+        if audioChanged {
+            audioLoaded = false
+            audioTracksLoaded = false
+            await loadAudioLibraryIfNeeded()
+            await loadAudioTracksIfNeeded()
+            if let revisions, audioLoadError == nil, audioTracksError == nil {
+                V5RevisionStore.shared.setAudio(revisions.audio)
+            }
+            reloaded.append("audio")
+        }
+
+        let videoChanged = revisions.map { $0.video != V5RevisionStore.shared.video } ?? true
+        if videoChanged {
+            let videoModel = RemoteVideoLibraryModel.shared
+            await videoModel.reload()
+            if let revisions, videoModel.listError == nil {
+                V5RevisionStore.shared.setVideo(revisions.video)
+            }
+            reloaded.append("video")
+        }
+
+        let aiChanged = revisions.map { $0.ai != V5RevisionStore.shared.ai } ?? true
+        if aiChanged {
+            // 先更新内存 revision 再通知：书架收到通知后校验到的就是新值。
+            if let revisions { V5RevisionStore.shared.setAi(revisions.ai) }
+            NotificationCenter.default.post(name: .v5LocalAiChanged, object: nil)
+            reloaded.append("ai")
+        }
+
+        if !reloaded.isEmpty {
+            let ms = Int(Date().timeIntervalSince(started) * 1000)
+            logEvent("v5 reload changed=\(reloaded.joined(separator: ",")) ms=\(ms)")
+        }
     }
 
     /// 首次同步期间 v5_tick 要下载大量封面原图；这里记录业务库中已落地的条目数，
@@ -789,6 +848,7 @@ final class OnboardingModel: ObservableObject {
             guard await loadLibraryWorks() else {
                 return .failure("读取书库索引失败")
             }
+            await syncDomainRevision("v5_library_revision") { V5RevisionStore.shared.setLibrary($0) }
             await loadDownloadedUnits()
             let newWorks = works.filter { !oldIds.contains($0.workId) }
             let newManga = newWorks.filter { $0.workType == "manga" }.count
@@ -812,6 +872,7 @@ final class OnboardingModel: ObservableObject {
             if let error = audioTracksError {
                 return .failure("音频曲目读取失败：\(error)")
             }
+            await syncDomainRevision("v5_audio_revision") { V5RevisionStore.shared.setAudio($0) }
             return .success("\(audioAlbumList.count) 张专辑，\(audioTrackList.count) 首")
 
         case .video:
@@ -827,6 +888,7 @@ final class OnboardingModel: ObservableObject {
             if let error = model.listError {
                 return .failure("视频列表同步失败：\(error)")
             }
+            await syncDomainRevision("v5_video_revision") { V5RevisionStore.shared.setVideo($0) }
             let newItems = model.items
             let oldKeys = Set(oldItems.map(\.key))
             let added = newItems.filter { !oldKeys.contains($0.key) }.count
@@ -885,6 +947,21 @@ final class OnboardingModel: ObservableObject {
             return true
         case .failure:
             return false
+        }
+    }
+
+    /// 显式重载某个域后，把引擎最新 revision 写回内存版本号，避免下一次门控
+    /// 把同一次变化误判为“又变了”再刷新一遍。
+    private func syncDomainRevision(
+        _ action: String,
+        _ apply: (String) -> Void
+    ) async {
+        let result = await TelegramEngineClient.call(
+            ["action": action],
+            as: V5RevisionValue.self
+        )
+        if case .success(let value) = result {
+            apply(value.revision)
         }
     }
 
@@ -1008,23 +1085,35 @@ final class OnboardingModel: ObservableObject {
         return nil
     }
 
-    /// 每次启动/进入后台清理上一段运行留下的临时内容缓存。
+    /// 启动/进入后台的内容缓存维护。
+    /// 默认 `maintenance`：引擎只按容量/时间做持久化 LRU 淘汰（remote_pages /
+    /// video_chunks 不再整目录清空），小说消息缓存也只做过期/超量淘汰。
+    /// `mode: "full"` 才是整目录清空，保留给显式的手动清理入口。
     /// 封面、书名/视频名索引和主动下载的离线漫画、视频备份不在这里删除。
-    func cleanupSessionCaches() async {
+    func cleanupSessionCaches(mode: String = "maintenance") async {
         let result = await TelegramEngineClient.call(
-            ["action": "session_cache_cleanup"],
+            ["action": "session_cache_cleanup", "mode": mode],
             as: OnboardingSessionCleanupResult.self
         )
         switch result {
         case .success(let info):
             NSLog(
-                "[WenmanCleanup] engine page=\(info.pageCacheBytesRemoved ?? 0) video=\(info.videoCacheBytesRemoved ?? 0) videoSkipped=\(info.videoCacheSkipped ?? false)"
+                "[WenmanCleanup] engine mode=\(mode) page=\(info.pageCacheBytesRemoved ?? 0) video=\(info.videoCacheBytesRemoved ?? 0) videoSkipped=\(info.videoCacheSkipped ?? false)"
             )
         case .failure(let error):
             NSLog("[WenmanCleanup] engine cleanup failed: \(error.message)")
         }
-        await NovelRemoteCache.shared.clearMessageCache()
-        NSLog("[WenmanCleanup] novel message cache cleared")
+        if mode == "full" {
+            await NovelRemoteCache.shared.clearMessageCache()
+            NSLog("[WenmanCleanup] novel message cache cleared (full)")
+        } else {
+            await NovelRemoteCache.shared.pruneMessageCache()
+            NSLog("[WenmanCleanup] novel message cache pruned (maintenance)")
+        }
+        let perf = V5PerfCounters.snapshotLine()
+        if !perf.isEmpty {
+            logEvent("perf counters \(perf)")
+        }
     }
 
     func recordProgress(
@@ -1059,6 +1148,7 @@ final class OnboardingModel: ObservableObject {
         case .success(let library):
             audioAlbumList = library.albums
             audioLoadError = nil
+            audioRevision += 1
         case .failure(let error):
             audioLoadError = error.message
         }
@@ -1075,6 +1165,7 @@ final class OnboardingModel: ObservableObject {
         case .success(let tracks):
             audioTrackList = tracks
             audioTracksError = nil
+            audioRevision += 1
         case .failure(let error):
             audioTracksError = error.message
         }
@@ -1086,6 +1177,7 @@ final class OnboardingModel: ObservableObject {
         audioTracksLoaded = false
         await loadAudioLibraryIfNeeded()
         await loadAudioTracksIfNeeded()
+        await V5RevisionStore.shared.validateAudioRevision()
     }
 
     /// 进入音乐空间时的快速路径：启动同步时已经拉好远端索引和封面，
@@ -1094,6 +1186,7 @@ final class OnboardingModel: ObservableObject {
         LocalAudioStore.shared.loadIfNeeded()
         await loadAudioLibraryIfNeeded()
         await loadAudioTracksIfNeeded()
+        await V5RevisionStore.shared.validateAudioRevision()
     }
 
     /// 音乐库菜单里的手动刷新：先更新书库索引/封面包指针，再重新拉音频封面和曲目。
@@ -1106,6 +1199,7 @@ final class OnboardingModel: ObservableObject {
         audioTracksError = nil
         await loadAudioLibraryIfNeeded()
         await loadAudioTracksIfNeeded()
+        await V5RevisionStore.shared.validateAudioRevision()
     }
 
     /// 本地曲目登记/删除后重新读 v5.1 业务库（不重新 tick，发送交给下一次同步）。
@@ -1116,6 +1210,7 @@ final class OnboardingModel: ObservableObject {
         audioTracksError = nil
         await loadAudioLibraryIfNeeded()
         await loadAudioTracksIfNeeded()
+        await V5RevisionStore.shared.validateAudioRevision()
     }
 
     func requestCover(_ messageId: Int?) {
@@ -1173,6 +1268,10 @@ final class OnboardingModel: ObservableObject {
             self.audioLoadError = nil
             self.audioTracksLoaded = false
             self.audioTracksError = nil
+            self.audioRevision += 1
+            V5RevisionStore.shared.apply(
+                V5Revisions(audio: "", library: "", video: "", ai: "")
+            )
             self.syncSummary = nil
             self.userName = nil
             self.userUsername = nil

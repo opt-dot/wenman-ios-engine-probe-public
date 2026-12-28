@@ -11,6 +11,16 @@ final class AudioPlaybackProgress: ObservableObject {
     @Published var isBuffering = false
 }
 
+/// 只暴露曲库/迷你播放器真正需要的少数状态（当前曲目 id、是否在播、最近播放）。
+/// 曲库行、网格、迷你播放器的当前态小视图观察它，而不是观察整个
+/// AudioPlayerController：lyricsText / currentVersions / queue 等发布不再带动整页重算。
+@MainActor
+final class MusicPlaybackStateRelay: ObservableObject {
+    @Published var currentID: String?
+    @Published var isPlaying = false
+    @Published var recentTracks: [MusicTrack] = []
+}
+
 private struct PersistedPlaybackContext: Codable {
     let current: MusicTrack
     let queueIDs: [String]
@@ -34,20 +44,41 @@ private enum AudioPlaybackStorage {
 final class AudioPlayerController: NSObject, ObservableObject {
     static let shared = AudioPlayerController()
 
-    @Published private(set) var current: MusicTrack?
+    @Published private(set) var current: MusicTrack? {
+        didSet { syncPlaybackStateRelay() }
+    }
     @Published private(set) var queue: [MusicTrack] = []
     @Published private(set) var queueIndex = 0
-    @Published private(set) var isPlaying = false
+    @Published private(set) var isPlaying = false {
+        didSet { syncPlaybackStateRelay() }
+    }
     @Published private(set) var repeatMode: AudioRepeatMode = .off
     @Published private(set) var isShuffle = false
     @Published private(set) var lyricsText: String?
     @Published private(set) var errorText: String?
-    @Published private(set) var recentTracks: [MusicTrack] = []
+    @Published private(set) var recentTracks: [MusicTrack] = [] {
+        didSet { syncPlaybackStateRelay() }
+    }
     /// 当前逻辑歌曲的全部可播放版本（播放页“源文件”菜单用）。
     @Published private(set) var currentVersions: [MusicTrack] = []
     private var versionCatalog: [String: [MusicTrack]] = [:]
+    private var versionCatalogSignature: Int?
 
     let progress = AudioPlaybackProgress()
+    /// 细粒度观察入口（只关心 currentID/isPlaying/recentTracks 的小视图使用）。
+    let playbackState = MusicPlaybackStateRelay()
+
+    private func syncPlaybackStateRelay() {
+        if playbackState.currentID != current?.id {
+            playbackState.currentID = current?.id
+        }
+        if playbackState.isPlaying != isPlaying {
+            playbackState.isPlaying = isPlaying
+        }
+        if playbackState.recentTracks != recentTracks {
+            playbackState.recentTracks = recentTracks
+        }
+    }
 
     var currentTime: Double {
         get { progress.currentTime }
@@ -133,6 +164,22 @@ final class AudioPlayerController: NSObject, ObservableObject {
 
     /// 曲库加载完后把全库曲目登记成版本目录；播放时据此默认选 FLAC。
     func updateVersionCatalog(_ tracks: [MusicTrack]) {
+        // 目录签名没变就不重建、不刷新 currentVersions，避免重复 @Published。
+        var hasher = Hasher()
+        hasher.combine(tracks.count)
+        for track in tracks {
+            hasher.combine(track.id)
+            hasher.combine(track.songKey)
+            hasher.combine(track.sourcePreferred)
+            hasher.combine(track.format)
+            hasher.combine(track.bitDepth)
+            hasher.combine(track.sampleRate)
+            hasher.combine(track.bitrateKbps)
+            hasher.combine(track.remoteMessageId)
+        }
+        let signature = hasher.finalize()
+        if versionCatalogSignature == signature { return }
+        versionCatalogSignature = signature
         var groups: [String: [MusicTrack]] = [:]
         for track in tracks {
             guard let key = MusicVersioning.groupKey(for: track) else { continue }
@@ -636,17 +683,35 @@ final class AudioPlayerController: NSObject, ObservableObject {
         lyricsTask = nil
         lyricsText = nil
         if let localLyricsURL = track.localLyricsURL {
+            let attrs = try? FileManager.default.attributesOfItem(atPath: localLyricsURL.path)
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let localKey = "local|\(localLyricsURL.path)|\(Int64(mtime))"
+            if let cached = MusicLyricsCache.shared.cached(trackId: localKey, revision: "local") {
+                V5PerfCounters.bump("lyrics_local_cache_hit")
+                lyricsText = cached.isEmpty ? nil : cached
+                return
+            }
             lyricsTask = Task { @MainActor [weak self] in
                 let text = await Task.detached(priority: .utility) {
                     try? String(contentsOf: localLyricsURL, encoding: .utf8)
                 }.value
                 guard !Task.isCancelled, let self, self.current?.id == track.id else { return }
-                self.lyricsText = text
+                let resolved = text ?? ""
+                MusicLyricsCache.shared.store(resolved, trackId: localKey, revision: "local")
+                self.lyricsText = resolved.isEmpty ? nil : resolved
             }
             return
         }
         guard let albumId = track.albumId, let trackIndex = track.trackIndex else { return }
         let trackId = track.uid ?? track.id
+        // 歌词缓存 key = trackId + 当前 audio revision；同歌重复播放/切回立即显示。
+        let revision = V5RevisionStore.shared.audio
+        if let cached = MusicLyricsCache.shared.cached(trackId: trackId, revision: revision) {
+            V5PerfCounters.bump("lyrics_cache_hit")
+            lyricsText = cached.isEmpty ? nil : cached
+            return
+        }
+        V5PerfCounters.bump("lyrics_engine_fetch")
         lyricsTask = Task { @MainActor [weak self] in
             let result = await TelegramEngineClient.call(
                 [
@@ -659,6 +724,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
             )
             guard !Task.isCancelled, let self, self.current?.id == track.id else { return }
             if case .success(let value) = result {
+                let text = value.lyrics ?? ""
+                MusicLyricsCache.shared.store(text, trackId: trackId, revision: revision)
                 self.lyricsText = value.lyrics
             }
         }
@@ -928,22 +995,18 @@ final class AudioPlayerController: NSObject, ObservableObject {
         }
         for neighbor in indices where queue.indices.contains(neighbor) && neighbor != index {
             let item = queue[neighbor]
-            MusicArtworkLoader.shared.prefetch(
-                coverThumb: item.coverThumb,
-                localURL: item.localArtworkURL,
-                maxPixel: 1024,
-                priority: .high
-            )
+            // 邻曲只预热 512 + backdrop（.low 后台队列）；1024 只给当前曲目，
+            // 避免切歌瞬间同时起 9~11 个大图解码/编码任务抢 CPU。
             MusicArtworkLoader.shared.prefetch(
                 coverThumb: item.coverThumb,
                 localURL: item.localArtworkURL,
                 maxPixel: 512,
-                priority: .normal
+                priority: .low
             )
             MusicArtworkLoader.shared.prefetchBackdrop(
                 coverThumb: item.coverThumb,
                 localURL: item.localArtworkURL,
-                priority: .normal
+                priority: .low
             )
         }
     }

@@ -1,6 +1,221 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 曲库一次性派生快照：albumsByID / remoteTracks / allTracks / displayTracks 等
+/// 只在 `model.audioRevision`（音频列表变化）或本地曲库签名变化时重建，
+/// body 里多次访问直接命中缓存，不再每次重算 200+ 专辑/曲目的 map 与版本合并。
+struct MusicLibrarySnapshot {
+    let audioRevision: Int
+    let localSignature: Int
+    let albums: [OnboardingAudioAlbum]
+    let albumsByID: [String: OnboardingAudioAlbum]
+    let remoteTracks: [MusicTrack]
+    let localTracks: [MusicTrack]
+    let allTracks: [MusicTrack]
+    let displayTracks: [MusicTrack]
+    let playbackResolutionTracks: [MusicTrack]
+
+    static func build(
+        audioRevision: Int,
+        localSignature: Int,
+        albums: [OnboardingAudioAlbum],
+        tracks: [OnboardingAudioTrack],
+        localTracks: [MusicTrack]
+    ) -> MusicLibrarySnapshot {
+        var albumMap: [String: OnboardingAudioAlbum] = [:]
+        albumMap.reserveCapacity(albums.count)
+        for album in albums {
+            albumMap[album.albumId] = album
+        }
+        let remoteTracks: [MusicTrack] = tracks.map { track in
+            let album = albumMap[track.albumId ?? ""]
+            return MusicTrack(
+                remote: track,
+                albumCover: album?.coverThumb,
+                albumCoverPath: album?.coverPath
+            )
+        }
+        let allTracks = remoteTracks + localTracks.filter { $0.v5TrackUid == nil }
+        let displayTracks = MusicVersioning.collapse(allTracks)
+        var seen = Set<String>()
+        let playbackResolutionTracks = (remoteTracks + localTracks).filter {
+            seen.insert($0.id).inserted
+        }
+        return MusicLibrarySnapshot(
+            audioRevision: audioRevision,
+            localSignature: localSignature,
+            albums: albums,
+            albumsByID: albumMap,
+            remoteTracks: remoteTracks,
+            localTracks: localTracks,
+            allTracks: allTracks,
+            displayTracks: displayTracks,
+            playbackResolutionTracks: playbackResolutionTracks
+        )
+    }
+}
+
+/// 不触发 SwiftUI 重算的引用盒子缓存（@State 持有引用本身，属性变更不发通知）。
+final class MusicLibrarySnapshotStore {
+    private var cached: MusicLibrarySnapshot?
+    private var cachedKey = ""
+
+    func snapshot(
+        audioRevision: Int,
+        localSignature: Int,
+        albums: [OnboardingAudioAlbum],
+        tracks: [OnboardingAudioTrack],
+        localTracks: () -> [MusicTrack]
+    ) -> MusicLibrarySnapshot {
+        let key = "\(audioRevision)|\(localSignature)"
+        if cachedKey == key, let cached {
+            return cached
+        }
+        V5PerfCounters.bump("library_snapshot_build")
+        let built = MusicLibrarySnapshot.build(
+            audioRevision: audioRevision,
+            localSignature: localSignature,
+            albums: albums,
+            tracks: tracks,
+            localTracks: localTracks()
+        )
+        cached = built
+        cachedKey = key
+        return built
+    }
+}
+
+/// 可见行 ±3 的后台封面预取（窗口由原来的后 8 / 前 3 收缩到 ±3）。
+func musicPrefetchArtwork(
+    track: MusicTrack,
+    index: Int,
+    in tracks: [MusicTrack],
+    maxPixel: Int
+) {
+    guard !tracks.isEmpty else { return }
+    let lower = max(0, index - 3)
+    let upper = min(tracks.count - 1, index + 3)
+    guard lower <= upper else { return }
+    for offset in lower...upper {
+        let item = tracks[offset]
+        MusicArtworkLoader.shared.prefetch(
+            coverThumb: item.coverThumb,
+            localURL: item.localArtworkURL,
+            maxPixel: maxPixel,
+            priority: offset >= index && offset <= index + 2 ? .normal : .low
+        )
+    }
+}
+
+func musicPrefetchAlbumArtwork(
+    album: OnboardingAudioAlbum,
+    index: Int,
+    in albums: [OnboardingAudioAlbum]
+) {
+    guard !albums.isEmpty else { return }
+    let lower = max(0, index - 3)
+    let upper = min(albums.count - 1, index + 3)
+    guard lower <= upper else { return }
+    for offset in lower...upper {
+        let item = albums[offset]
+        MusicArtworkLoader.shared.prefetch(
+            coverThumb: item.coverThumb,
+            localURL: WenmanDataPaths.localURL(item.coverPath),
+            maxPixel: 384,
+            priority: .low
+        )
+    }
+}
+
+func musicTrackHeroID(_ track: MusicTrack, namespace: Namespace.ID?) -> String? {
+    guard namespace != nil else { return nil }
+    return MusicHeroID.trackArtwork(track.id)
+}
+
+func musicSearchHeading(_ title: String, count: Int) -> some View {
+    HStack(alignment: .firstTextBaseline) {
+        Text(title)
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(.white)
+        Spacer()
+        Text("\(count)")
+            .font(.system(size: 12, weight: .regular).monospacedDigit())
+            .foregroundStyle(PowerampPalette.tertiaryText)
+    }
+    .padding(.horizontal, 4)
+    .padding(.top, 6)
+}
+
+/// 最近播放列表：单独观察 MusicPlaybackStateRelay（recentTracks / currentID），
+/// 曲库整页不再因为播放状态发布而重算。
+private struct MusicRecentTracksSection: View {
+    @ObservedObject var state: MusicPlaybackStateRelay
+    let heroState: MusicHeroState
+    let trackHeroNamespace: Namespace.ID?
+    let onPlay: (MusicTrack, [MusicTrack]) -> Void
+    let headingTitle: String?
+    let emptyText: String
+    let idleIconName: String?
+
+    private var tracks: [MusicTrack] {
+        MusicVersioning.collapse(state.recentTracks)
+    }
+
+    var body: some View {
+        let items = tracks
+        if items.isEmpty {
+            if let idleIconName {
+                VStack(spacing: 12) {
+                    Image(systemName: idleIconName)
+                        .font(.system(size: 28, weight: .medium))
+                        .foregroundStyle(PowerampPalette.tertiaryText)
+                    Text(emptyText)
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(PowerampPalette.tertiaryText)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 70)
+            } else {
+                Text(emptyText)
+                    .font(.system(size: 15, weight: .regular))
+                    .foregroundStyle(PowerampPalette.tertiaryText)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 60)
+                    .padding(.horizontal, 24)
+            }
+        } else {
+            if let headingTitle {
+                musicSearchHeading(headingTitle, count: items.count)
+            }
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, track in
+                    MusicTrackPlaybackStateReader(state: state, trackID: track.id) { isCurrent in
+                        MusicHeroSourceStateReader(hero: heroState, trackID: track.id) { hidden in
+                            PowerampTrackRow(
+                                track: track,
+                                isCurrent: isCurrent,
+                                showCover: true,
+                                heroID: musicTrackHeroID(track, namespace: trackHeroNamespace),
+                                heroNamespace: trackHeroNamespace,
+                                heroArtworkHidden: hidden,
+                                identifier: "musicTrack-\(track.id)"
+                            ) {
+                                onPlay(track, items)
+                            }
+                        }
+                    }
+                    .onAppear {
+                        musicPrefetchArtwork(track: track, index: index, in: items, maxPixel: 256)
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
 enum MusicLibraryLayout: String {
     case two = "2"
     case three = "3"
@@ -39,7 +254,9 @@ enum MusicLibraryLayout: String {
 
 struct MusicHomeView: View {
     @ObservedObject var model: OnboardingModel
-    @ObservedObject var player: AudioPlayerController
+    /// 只作为调用入口传入，不在这里观察整个 player；当前曲目态由行/网格小视图
+    /// 通过 `player.playbackState`（只含 currentID/isPlaying/recentTracks）观察。
+    let player: AudioPlayerController
     @Binding var selectedAlbum: OnboardingAudioAlbum?
     let albumNamespace: Namespace.ID
     var searchMode = false
@@ -47,8 +264,9 @@ struct MusicHomeView: View {
     var onSearch: (() -> Void)? = nil
     /// 曲库封面 → 播放页封面的共享 hero 空间；不传时退化为普通点击播放。
     var trackHeroNamespace: Namespace.ID? = nil
-    /// 正在展示播放页的源歌曲：源封面暂时隐藏，让 hero 目标接管动画。
-    var heroHiddenTrackID: String? = nil
+    /// hero 源隐藏状态：只由源 cell 通过 `MusicHeroSourceStateReader` 观察，
+    /// 不再作为 MusicHomeView 参数变化触发整页重算。
+    let heroState: MusicHeroState
     /// 从曲库封面点开时同时打开播放页；nil 则仍然是只播放 + 迷你播放器换歌。
     var onPlayFromCover: ((MusicTrack, [MusicTrack]) -> Void)? = nil
     @StateObject private var localStore = LocalAudioStore.shared
@@ -59,52 +277,31 @@ struct MusicHomeView: View {
     @State private var query = ""
     @State private var selectedGroup: MusicGroup?
     @State private var showImporter = false
+    @State private var snapshotStore = MusicLibrarySnapshotStore()
 
-    private var albumsByID: [String: OnboardingAudioAlbum] {
-        var result: [String: OnboardingAudioAlbum] = [:]
-        for album in model.audioAlbumList {
-            result[album.albumId] = album
-        }
-        return result
-    }
-
-    private var remoteTracks: [MusicTrack] {
-        let albumMap = albumsByID
-        return model.audioTrackList.map { track in
-            let album = albumMap[track.albumId ?? ""]
-            return MusicTrack(
-                remote: track,
-                albumCover: album?.coverThumb,
-                albumCoverPath: album?.coverPath
-            )
+    /// 只在 audioRevision / 本地曲库签名变化时重建的曲库快照。
+    private var snapshot: MusicLibrarySnapshot {
+        snapshotStore.snapshot(
+            audioRevision: model.audioRevision,
+            localSignature: localStore.revisionSignature,
+            albums: model.audioAlbumList,
+            tracks: model.audioTrackList
+        ) {
+            localStore.tracks
         }
     }
 
-    private var localTracks: [MusicTrack] {
-        localStore.tracks
-    }
-
-    private var allTracks: [MusicTrack] {
-        // 本地导入的曲目在 v5.1 里已进入同一个业务库并随 v5 列表返回；
-        // 本地曲库记录（v5TrackUid != nil）继续用于「本地/文件夹」分类，
-        // 但在「所有歌曲」等合并列表里以 v5 记录为准，避免重复显示。
-        remoteTracks + localTracks.filter { $0.v5TrackUid == nil }
-    }
-
+    private var albumsByID: [String: OnboardingAudioAlbum] { snapshot.albumsByID }
+    private var remoteTracks: [MusicTrack] { snapshot.remoteTracks }
+    private var localTracks: [MusicTrack] { snapshot.localTracks }
+    /// 本地导入的曲目在 v5.1 里已进入同一个业务库并随 v5 列表返回；
+    /// 本地曲库记录（v5TrackUid != nil）继续用于「本地/文件夹」分类，
+    /// 但在「所有歌曲」等合并列表里以 v5 记录为准，避免重复显示。
+    private var allTracks: [MusicTrack] { snapshot.allTracks }
     /// 列表展示用：同一 `songKey` 的多版本合并为一个条目，默认源由桌面校验/FLAC 偏好决定。
-    private var displayTracks: [MusicTrack] {
-        MusicVersioning.collapse(allTracks)
-    }
-
-    private var recentDisplayTracks: [MusicTrack] {
-        MusicVersioning.collapse(player.recentTracks)
-    }
-
+    private var displayTracks: [MusicTrack] { snapshot.displayTracks }
     /// 队列恢复用：保留远程曲目与全部本地曲目，避免本地分类播放的队列 ID 被丢掉。
-    private var playbackResolutionTracks: [MusicTrack] {
-        var seen = Set<String>()
-        return (remoteTracks + localTracks).filter { seen.insert($0.id).inserted }
-    }
+    private var playbackResolutionTracks: [MusicTrack] { snapshot.playbackResolutionTracks }
 
     private var isLoadingTracks: Bool {
         !model.audioTracksLoaded && model.audioTracksError == nil
@@ -117,7 +314,7 @@ struct MusicHomeView: View {
     private var searchAlbums: [OnboardingAudioAlbum] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !needle.isEmpty else { return [] }
-        return model.audioAlbumList.filter { album in
+        return snapshot.albums.filter { album in
             album.title.lowercased().contains(needle)
                 || (album.albumArtist ?? "").lowercased().contains(needle)
                 || (album.genre ?? "").lowercased().contains(needle)
@@ -158,13 +355,10 @@ struct MusicHomeView: View {
             localStore.loadIfNeeded()
             refreshMusicCatalogs()
         }
-        .onChange(of: model.audioTrackList.map(\.trackId)) { _ in
+        .onChange(of: model.audioRevision) { _ in
             refreshMusicCatalogs()
         }
-        .onChange(of: model.audioAlbumList.map(\.albumId)) { _ in
-            refreshMusicCatalogs()
-        }
-        .onChange(of: localStore.tracks.map(\.id)) { _ in
+        .onChange(of: localStore.revisionSignature) { _ in
             refreshMusicCatalogs()
         }
         .fileImporter(
@@ -203,49 +397,6 @@ struct MusicHomeView: View {
             onPlayFromCover(track, queue)
         } else {
             player.play(track: track, queue: queue)
-        }
-    }
-
-    /// 可见行 + 前后窗口预取。LazyVGrid 不会一次性创建全部 cell，
-    /// onAppear 时顺手把后面 8 张、前面 3 张封面预热到内存/磁盘。
-    private func prefetchArtwork(
-        track: MusicTrack,
-        index: Int,
-        in tracks: [MusicTrack],
-        maxPixel: Int
-    ) {
-        guard !tracks.isEmpty else { return }
-        let lower = max(0, index - 3)
-        let upper = min(tracks.count - 1, index + 8)
-        guard lower <= upper else { return }
-        for offset in lower...upper {
-            let item = tracks[offset]
-            MusicArtworkLoader.shared.prefetch(
-                coverThumb: item.coverThumb,
-                localURL: item.localArtworkURL,
-                maxPixel: maxPixel,
-                priority: offset >= index && offset <= index + 2 ? .normal : .low
-            )
-        }
-    }
-
-    private func prefetchAlbumArtwork(
-        album: OnboardingAudioAlbum,
-        index: Int,
-        in albums: [OnboardingAudioAlbum]
-    ) {
-        guard !albums.isEmpty else { return }
-        let lower = max(0, index - 2)
-        let upper = min(albums.count - 1, index + 6)
-        guard lower <= upper else { return }
-        for offset in lower...upper {
-            let item = albums[offset]
-            MusicArtworkLoader.shared.prefetch(
-                coverThumb: item.coverThumb,
-                localURL: WenmanDataPaths.localURL(item.coverPath),
-                maxPixel: 384,
-                priority: .low
-            )
         }
     }
 
@@ -447,7 +598,7 @@ struct MusicHomeView: View {
         case .folders, .local:
             return localTracks
         case .recent:
-            return MusicVersioning.collapse(player.recentTracks)
+            return MusicVersioning.collapse(player.playbackState.recentTracks)
         default:
             return displayTracks
         }
@@ -508,36 +659,41 @@ struct MusicHomeView: View {
 
     @ViewBuilder
     private func songsContent(width: CGFloat) -> some View {
-        if isLoadingTracks && displayTracks.isEmpty {
+        let snap = snapshot
+        if isLoadingTracks && snap.displayTracks.isEmpty {
             loadingView
-        } else if let error = model.audioTracksError, displayTracks.isEmpty {
+        } else if let error = model.audioTracksError, snap.displayTracks.isEmpty {
             errorText(error)
-        } else if displayTracks.isEmpty {
+        } else if snap.displayTracks.isEmpty {
             libraryEmpty("曲库里还没有歌曲。")
         } else if libraryLayout.isList {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(displayTracks.enumerated()), id: \.element.id) { index, track in
-                    PowerampTrackRow(
-                        track: track,
-                        isCurrent: player.isCurrent(track),
-                        showCover: true,
-                        heroID: trackHeroID(track),
-                        heroNamespace: trackHeroNamespace,
-                        heroArtworkHidden: isHeroSourceHidden(track),
-                        identifier: "musicTrack-\(track.id)"
-                    ) {
-                        playTrack(track, queue: displayTracks)
+                ForEach(Array(snap.displayTracks.enumerated()), id: \.element.id) { index, track in
+                    MusicTrackPlaybackStateReader(state: player.playbackState, trackID: track.id) { isCurrent in
+                        MusicHeroSourceStateReader(hero: heroState, trackID: track.id) { hidden in
+                            PowerampTrackRow(
+                                track: track,
+                                isCurrent: isCurrent,
+                                showCover: true,
+                                heroID: musicTrackHeroID(track, namespace: trackHeroNamespace),
+                                heroNamespace: trackHeroNamespace,
+                                heroArtworkHidden: hidden,
+                                identifier: "musicTrack-\(track.id)"
+                            ) {
+                                playTrack(track, queue: snap.displayTracks)
+                            }
+                        }
                     }
                     .onAppear {
-                        prefetchArtwork(track: track, index: index, in: displayTracks, maxPixel: 256)
+                        musicPrefetchArtwork(track: track, index: index, in: snap.displayTracks, maxPixel: 256)
                     }
                 }
             }
             .padding(.horizontal, 16)
         } else {
             LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
-                ForEach(Array(displayTracks.enumerated()), id: \.element.id) { index, track in
-                    trackGridCell(track, queue: displayTracks, index: index)
+                ForEach(Array(snap.displayTracks.enumerated()), id: \.element.id) { index, track in
+                    trackGridCell(track, queue: snap.displayTracks, index: index)
                 }
             }
             .padding(.horizontal, 2)
@@ -546,22 +702,23 @@ struct MusicHomeView: View {
 
     @ViewBuilder
     private func albumsContent(width: CGFloat) -> some View {
-        if isLoadingAlbums && model.audioAlbumList.isEmpty {
+        let albums = snapshot.albums
+        if isLoadingAlbums && albums.isEmpty {
             loadingView
-        } else if let error = model.audioLoadError, model.audioAlbumList.isEmpty {
+        } else if let error = model.audioLoadError, albums.isEmpty {
             errorText(error)
-        } else if model.audioAlbumList.isEmpty {
+        } else if albums.isEmpty {
             libraryEmpty("曲库里还没有专辑。桌面导入音频后会显示在这里。")
         } else if libraryLayout.isList {
             LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(model.audioAlbumList.enumerated()), id: \.element.id) { index, album in
+                ForEach(Array(albums.enumerated()), id: \.element.id) { index, album in
                     if selectedAlbum?.albumId != album.albumId {
                         albumListRow(album)
                             .onAppear {
-                                prefetchAlbumArtwork(
+                                musicPrefetchAlbumArtwork(
                                     album: album,
                                     index: index,
-                                    in: model.audioAlbumList
+                                    in: albums
                                 )
                             }
                     }
@@ -570,14 +727,14 @@ struct MusicHomeView: View {
             .padding(.horizontal, 16)
         } else {
             LazyVGrid(columns: gridColumns(for: width), spacing: 4) {
-                ForEach(Array(model.audioAlbumList.enumerated()), id: \.element.id) { index, album in
+                ForEach(Array(albums.enumerated()), id: \.element.id) { index, album in
                     if selectedAlbum?.albumId != album.albumId {
                         albumGridCell(album)
                             .onAppear {
-                                prefetchAlbumArtwork(
+                                musicPrefetchAlbumArtwork(
                                     album: album,
                                     index: index,
-                                    in: model.audioAlbumList
+                                    in: albums
                                 )
                             }
                     }
@@ -755,19 +912,23 @@ struct MusicHomeView: View {
         } else {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(localTracks.enumerated()), id: \.element.id) { index, track in
-                    PowerampTrackRow(
-                        track: track,
-                        isCurrent: player.isCurrent(track),
-                        showCover: true,
-                        heroID: trackHeroID(track),
-                        heroNamespace: trackHeroNamespace,
-                        heroArtworkHidden: isHeroSourceHidden(track),
-                        identifier: "musicTrack-\(track.id)"
-                    ) {
-                        playTrack(track, queue: localTracks)
+                    MusicTrackPlaybackStateReader(state: player.playbackState, trackID: track.id) { isCurrent in
+                        MusicHeroSourceStateReader(hero: heroState, trackID: track.id) { hidden in
+                            PowerampTrackRow(
+                                track: track,
+                                isCurrent: isCurrent,
+                                showCover: true,
+                                heroID: musicTrackHeroID(track, namespace: trackHeroNamespace),
+                                heroNamespace: trackHeroNamespace,
+                                heroArtworkHidden: hidden,
+                                identifier: "musicTrack-\(track.id)"
+                            ) {
+                                playTrack(track, queue: localTracks)
+                            }
+                        }
                     }
                     .onAppear {
-                        prefetchArtwork(track: track, index: index, in: localTracks, maxPixel: 256)
+                        musicPrefetchArtwork(track: track, index: index, in: localTracks, maxPixel: 256)
                     }
                     .contextMenu {
                         Button(role: .destructive) {
@@ -784,34 +945,15 @@ struct MusicHomeView: View {
 
     @ViewBuilder
     private var recentContent: some View {
-        if recentDisplayTracks.isEmpty {
-            libraryEmpty("还没有播放记录。")
-        } else {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(recentDisplayTracks.enumerated()), id: \.element.id) { index, track in
-                    PowerampTrackRow(
-                        track: track,
-                        isCurrent: player.isCurrent(track),
-                        showCover: true,
-                        heroID: trackHeroID(track),
-                        heroNamespace: trackHeroNamespace,
-                        heroArtworkHidden: isHeroSourceHidden(track),
-                        identifier: "musicTrack-\(track.id)"
-                    ) {
-                        playTrack(track, queue: recentDisplayTracks)
-                    }
-                    .onAppear {
-                        prefetchArtwork(
-                            track: track,
-                            index: index,
-                            in: recentDisplayTracks,
-                            maxPixel: 256
-                        )
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-        }
+        MusicRecentTracksSection(
+            state: player.playbackState,
+            heroState: heroState,
+            trackHeroNamespace: trackHeroNamespace,
+            onPlay: { track, queue in playTrack(track, queue: queue) },
+            headingTitle: nil,
+            emptyText: "还没有播放记录。",
+            idleIconName: nil
+        )
     }
 
     private var importButton: some View {
@@ -977,34 +1119,28 @@ struct MusicHomeView: View {
         queue: [MusicTrack],
         index: Int = 0
     ) -> some View {
-        PowerampGridCell(
-            title: track.title,
-            subtitle: track.displayArtist,
-            coverThumb: track.coverThumb,
-            localURL: track.localArtworkURL,
-            cornerRadius: 16,
-            isCurrent: player.isCurrent(track),
-            heroID: trackHeroID(track),
-            heroNamespace: trackHeroNamespace,
-            heroArtworkHidden: isHeroSourceHidden(track),
-            artworkMaxPixel: 384,
-            identifier: "musicTrack-\(track.id)"
-        ) {
-            playTrack(track, queue: queue)
+        MusicTrackPlaybackStateReader(state: player.playbackState, trackID: track.id) { isCurrent in
+            MusicHeroSourceStateReader(hero: heroState, trackID: track.id) { hidden in
+                PowerampGridCell(
+                    title: track.title,
+                    subtitle: track.displayArtist,
+                    coverThumb: track.coverThumb,
+                    localURL: track.localArtworkURL,
+                    cornerRadius: 16,
+                    isCurrent: isCurrent,
+                    heroID: musicTrackHeroID(track, namespace: trackHeroNamespace),
+                    heroNamespace: trackHeroNamespace,
+                    heroArtworkHidden: hidden,
+                    artworkMaxPixel: 384,
+                    identifier: "musicTrack-\(track.id)"
+                ) {
+                    playTrack(track, queue: queue)
+                }
+            }
         }
         .onAppear {
-            prefetchArtwork(track: track, index: index, in: queue, maxPixel: 384)
+            musicPrefetchArtwork(track: track, index: index, in: queue, maxPixel: 384)
         }
-    }
-
-    private func trackHeroID(_ track: MusicTrack) -> String? {
-        guard trackHeroNamespace != nil else { return nil }
-        return MusicHeroID.trackArtwork(track.id)
-    }
-
-    private func isHeroSourceHidden(_ track: MusicTrack) -> Bool {
-        guard let heroHiddenTrackID else { return false }
-        return heroHiddenTrackID == track.id
     }
 
     private func albumSubtitle(_ album: OnboardingAudioAlbum) -> String {
@@ -1087,7 +1223,7 @@ struct MusicHomeView: View {
             libraryEmpty("没有找到匹配「\(query)」的音乐。")
         } else {
             if !searchAlbums.isEmpty {
-                searchHeading("专辑", count: searchAlbums.count)
+                musicSearchHeading("专辑", count: searchAlbums.count)
                 if libraryLayout.isList {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(searchAlbums) { album in
@@ -1109,24 +1245,28 @@ struct MusicHomeView: View {
                 }
             }
             if !searchTracks.isEmpty {
-                searchHeading("歌曲", count: searchTracks.count)
+                musicSearchHeading("歌曲", count: searchTracks.count)
                     .padding(.top, 6)
                 if libraryLayout.isList {
                     LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(searchTracks.enumerated()), id: \.element.id) { index, track in
-                            PowerampTrackRow(
-                                track: track,
-                                isCurrent: player.isCurrent(track),
-                                showCover: true,
-                                heroID: trackHeroID(track),
-                                heroNamespace: trackHeroNamespace,
-                                heroArtworkHidden: isHeroSourceHidden(track),
-                                identifier: "musicTrack-\(track.id)"
-                            ) {
-                                playTrack(track, queue: searchTracks)
+                            MusicTrackPlaybackStateReader(state: player.playbackState, trackID: track.id) { isCurrent in
+                                MusicHeroSourceStateReader(hero: heroState, trackID: track.id) { hidden in
+                                    PowerampTrackRow(
+                                        track: track,
+                                        isCurrent: isCurrent,
+                                        showCover: true,
+                                        heroID: musicTrackHeroID(track, namespace: trackHeroNamespace),
+                                        heroNamespace: trackHeroNamespace,
+                                        heroArtworkHidden: hidden,
+                                        identifier: "musicTrack-\(track.id)"
+                                    ) {
+                                        playTrack(track, queue: searchTracks)
+                                    }
+                                }
                             }
                             .onAppear {
-                                prefetchArtwork(
+                                musicPrefetchArtwork(
                                     track: track,
                                     index: index,
                                     in: searchTracks,
@@ -1150,66 +1290,22 @@ struct MusicHomeView: View {
 
     @ViewBuilder
     private var searchIdleContent: some View {
-        if recentDisplayTracks.isEmpty {
-            VStack(spacing: 12) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 28, weight: .medium))
-                    .foregroundStyle(PowerampPalette.tertiaryText)
-                Text("搜索歌曲、专辑、艺术家、流派或年份")
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(PowerampPalette.tertiaryText)
-                    .multilineTextAlignment(.center)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 70)
-        } else {
-            searchHeading("最近播放", count: recentDisplayTracks.count)
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(recentDisplayTracks.enumerated()), id: \.element.id) { index, track in
-                    PowerampTrackRow(
-                        track: track,
-                        isCurrent: player.isCurrent(track),
-                        showCover: true,
-                        heroID: trackHeroID(track),
-                        heroNamespace: trackHeroNamespace,
-                        heroArtworkHidden: isHeroSourceHidden(track),
-                        identifier: "musicTrack-\(track.id)"
-                    ) {
-                        playTrack(track, queue: recentDisplayTracks)
-                    }
-                    .onAppear {
-                        prefetchArtwork(
-                            track: track,
-                            index: index,
-                            in: recentDisplayTracks,
-                            maxPixel: 256
-                        )
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-        }
-    }
-
-    private func searchHeading(_ title: String, count: Int) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title)
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(.white)
-            Spacer()
-            Text("\(count)")
-                .font(.system(size: 12, weight: .regular).monospacedDigit())
-                .foregroundStyle(PowerampPalette.tertiaryText)
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 6)
+        MusicRecentTracksSection(
+            state: player.playbackState,
+            heroState: heroState,
+            trackHeroNamespace: trackHeroNamespace,
+            onPlay: { track, queue in playTrack(track, queue: queue) },
+            headingTitle: "最近播放",
+            emptyText: "搜索歌曲、专辑、艺术家、流派或年份",
+            idleIconName: "magnifyingglass"
+        )
     }
 }
 
 struct MusicAlbumDetailView: View {
     let album: OnboardingAudioAlbum
-    @ObservedObject var model: OnboardingModel
-    @ObservedObject var player: AudioPlayerController
+    let model: OnboardingModel
+    let player: AudioPlayerController
     let artworkNamespace: Namespace.ID
     let onClose: () -> Void
     @State private var detail: OnboardingAudioAlbumDetail?
@@ -1232,17 +1328,22 @@ struct MusicAlbumDetailView: View {
                             let tracks = MusicVersioning.collapse(musicTracks(from: detail))
                             albumActionRow(tracks)
                             ForEach(Array(tracks.enumerated()), id: \.element.id) { index, track in
-                                PowerampTrackRow(
-                                    track: track,
-                                    isCurrent: player.isCurrent(track),
-                                    showCover: false,
-                                    number: track.trackNo
-                                        ?? track.trackIndex.map { $0 + 1 }
-                                        ?? index + 1,
-                                    showSubtitle: false,
-                                    identifier: "musicTrack-\(track.id)"
-                                ) {
-                                    player.play(track: track, queue: tracks)
+                                MusicTrackPlaybackStateReader(
+                                    state: player.playbackState,
+                                    trackID: track.id
+                                ) { isCurrent in
+                                    PowerampTrackRow(
+                                        track: track,
+                                        isCurrent: isCurrent,
+                                        showCover: false,
+                                        number: track.trackNo
+                                            ?? track.trackIndex.map { $0 + 1 }
+                                            ?? index + 1,
+                                        showSubtitle: false,
+                                        identifier: "musicTrack-\(track.id)"
+                                    ) {
+                                        player.play(track: track, queue: tracks)
+                                    }
                                 }
                             }
                         }
@@ -1380,14 +1481,35 @@ struct MusicAlbumDetailView: View {
     }
 
     private func loadDetail() async {
+        let albumId = album.albumId
+        // SWR：先用内存/磁盘缓存立即显示（条目里带 audio revision）。
+        if let cached = MusicAlbumDetailCache.shared.entry(albumId: albumId) {
+            detail = cached.detail
+            errorText = nil
+        }
+        // 再向引擎校验 revision；没变就直接返回，不再调用 v5_audio_album。
+        let live = await V5RevisionStore.shared.validateAudioRevision()
+        let revision = live ?? V5RevisionStore.shared.audio
+        if let cached = MusicAlbumDetailCache.shared.entry(albumId: albumId),
+            live != nil,
+            cached.revision == revision
+        {
+            return
+        }
+        if live == nil, detail != nil {
+            // revision 校验失败时保留已显示的缓存，不因为一次引擎抖动换成错误页。
+            return
+        }
         let result = await TelegramEngineClient.call(
-            ["action": "v5_audio_album", "album_id": album.albumId],
+            ["action": "v5_audio_album", "album_id": albumId],
             as: OnboardingAudioAlbumDetail.self
         )
         switch result {
         case .success(let value):
             detail = value
             errorText = nil
+            MusicAlbumDetailCache.shared.store(value, albumId: albumId, revision: revision)
+            V5PerfCounters.bump("album_detail_refresh")
         case .failure(let error):
             errorText = error.message
         }
@@ -1396,7 +1518,7 @@ struct MusicAlbumDetailView: View {
 
 struct MusicGroupTracksView: View {
     let group: MusicGroup
-    @ObservedObject var player: AudioPlayerController
+    let player: AudioPlayerController
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -1425,13 +1547,18 @@ struct MusicGroupTracksView: View {
                     groupHeader
                     groupActionRow
                     ForEach(group.tracks) { track in
-                        PowerampTrackRow(
-                            track: track,
-                            isCurrent: player.isCurrent(track),
-                            showCover: true,
-                            identifier: "musicTrack-\(track.id)"
-                        ) {
-                            player.play(track: track, queue: group.tracks)
+                        MusicTrackPlaybackStateReader(
+                            state: player.playbackState,
+                            trackID: track.id
+                        ) { isCurrent in
+                            PowerampTrackRow(
+                                track: track,
+                                isCurrent: isCurrent,
+                                showCover: true,
+                                identifier: "musicTrack-\(track.id)"
+                            ) {
+                                player.play(track: track, queue: group.tracks)
+                            }
                         }
                     }
                 }

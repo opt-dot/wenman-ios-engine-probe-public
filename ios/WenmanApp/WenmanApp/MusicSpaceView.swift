@@ -109,11 +109,32 @@ struct MusicSpaceBackdrop: View {
     }
 }
 
-private struct MusicDockHeightKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
+/// hero 源隐藏状态：只有源 cell 的 `MusicHeroSourceStateReader` 观察它，
+/// 播放页打开/关闭时不再通过 MusicHomeView 参数触发整页重算。
+@MainActor
+final class MusicHeroState: ObservableObject {
+    @Published var hiddenTrackID: String?
+}
 
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        value = nextValue()
+/// 底部 dock 的测量高度：由 dock 自己的 GeometryReader 写入，只有消费它的
+/// 播放页小视图观察；不再通过 PreferenceKey 回写 MusicSpaceView 的 @State。
+@MainActor
+final class MusicDockMetrics: ObservableObject {
+    @Published private(set) var height: CGFloat = 0
+
+    func update(_ value: CGFloat) {
+        let clamped = value.isFinite ? max(value, 0) : 0
+        guard abs(clamped - height) > 0.01 else { return }
+        height = clamped
+    }
+}
+
+/// 只观察 player.current 的细粒度背景包装：MusicSpaceView 整页不再观察 player。
+struct MusicSpacePlayerAmbientBackground: View {
+    @ObservedObject var player: AudioPlayerController
+
+    var body: some View {
+        MusicSpaceAmbientBackground(track: player.current)
     }
 }
 
@@ -122,10 +143,16 @@ struct MusicSpaceDock: View {
     @ObservedObject var player: AudioPlayerController
     let artworkNamespace: Namespace.ID
     @Binding var selectedTab: MusicSpaceTab
-    let showsMiniPlayer: Bool
+    /// 由 MusicSpaceView 的 showNowPlaying 状态传入；迷你播放器是否显示仍由
+    /// dock 自己观察 player.current 决定，父视图不再读取 player。
+    let hideMiniPlayer: Bool
     let onOpenNowPlaying: () -> Void
     let onExit: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var showsMiniPlayer: Bool {
+        !hideMiniPlayer && player.current != nil
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -160,17 +187,19 @@ struct MusicSpaceDock: View {
 
 struct MusicSpaceView: View {
     @ObservedObject var model: OnboardingModel
-    @ObservedObject var player: AudioPlayerController
+    /// 不在这里观察整个 player：环境色/dock/播放页分别由各自的小视图观察，
+    /// 避免 lyricsText / currentVersions / queue 等发布触发整页重算。
+    let player: AudioPlayerController
     let onExit: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var selectedTab: MusicSpaceTab = .library
     @State private var selectedAlbum: OnboardingAudioAlbum?
     @State private var showNowPlaying = false
-    @State private var dockHeight: CGFloat = 0
     @State private var nowPlayingHeroTrackID: String?
     @State private var nowPlayingHeroFromLibrary = false
-    @State private var heroHiddenTrackID: String?
+    @StateObject private var heroState = MusicHeroState()
+    @StateObject private var dockMetrics = MusicDockMetrics()
     @Namespace private var nowPlayingNamespace
     @Namespace private var libraryAlbumNamespace
     @Namespace private var searchAlbumNamespace
@@ -188,7 +217,7 @@ struct MusicSpaceView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            MusicSpaceAmbientBackground(track: player.current)
+            MusicSpacePlayerAmbientBackground(player: player)
 
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -217,7 +246,7 @@ struct MusicSpaceView: View {
                     artworkHeroID: nowPlayingHeroFromLibrary
                         ? MusicHeroID.trackArtwork(nowPlayingHeroTrackID ?? "")
                         : MusicHeroID.nowPlayingArtwork,
-                    bottomInset: dockHeight
+                    dockMetrics: dockMetrics
                 ) {
                     closeNowPlaying()
                 }
@@ -229,7 +258,7 @@ struct MusicSpaceView: View {
                 player: player,
                 artworkNamespace: nowPlayingNamespace,
                 selectedTab: selectedTabBinding,
-                showsMiniPlayer: player.current != nil && !showNowPlaying,
+                hideMiniPlayer: showNowPlaying,
                 onOpenNowPlaying: openNowPlaying,
                 onExit: exitMusicSpace
             )
@@ -239,7 +268,10 @@ struct MusicSpaceView: View {
             .background(
                 GeometryReader { proxy in
                     Color.clear
-                        .preference(key: MusicDockHeightKey.self, value: proxy.size.height)
+                        .onAppear { dockMetrics.update(proxy.size.height) }
+                        .onChange(of: proxy.size.height) { newHeight in
+                            dockMetrics.update(newHeight)
+                        }
                 }
             )
             .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -259,7 +291,6 @@ struct MusicSpaceView: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: selectedTab)
-        .onPreferenceChange(MusicDockHeightKey.self) { dockHeight = $0 }
         .task {
             await model.ensureMusicSpaceAudioReady()
             LocalAudioStore.shared.loadIfNeeded()
@@ -285,7 +316,7 @@ struct MusicSpaceView: View {
                     }
                 },
                 trackHeroNamespace: nowPlayingNamespace,
-                heroHiddenTrackID: showNowPlaying ? heroHiddenTrackID : nil,
+                heroState: heroState,
                 onPlayFromCover: { track, queue in
                     openNowPlayingFromCover(track: track, queue: queue)
                 }
@@ -301,7 +332,7 @@ struct MusicSpaceView: View {
                 searchMode: true,
                 autoLoadAudio: false,
                 trackHeroNamespace: nowPlayingNamespace,
-                heroHiddenTrackID: showNowPlaying ? heroHiddenTrackID : nil,
+                heroState: heroState,
                 onPlayFromCover: { track, queue in
                     openNowPlayingFromCover(track: track, queue: queue)
                 }
@@ -318,7 +349,7 @@ struct MusicSpaceView: View {
     private func openNowPlaying() {
         nowPlayingHeroTrackID = nil
         nowPlayingHeroFromLibrary = false
-        heroHiddenTrackID = nil
+        heroState.hiddenTrackID = nil
         withAnimation(reduceMotion ? nil : MusicMotion.spring) {
             showNowPlaying = true
         }
@@ -329,7 +360,7 @@ struct MusicSpaceView: View {
     private func openNowPlayingFromCover(track: MusicTrack, queue: [MusicTrack]) {
         nowPlayingHeroTrackID = track.id
         nowPlayingHeroFromLibrary = true
-        heroHiddenTrackID = track.id
+        heroState.hiddenTrackID = track.id
         player.play(track: track, queue: queue)
         withAnimation(reduceMotion ? nil : MusicMotion.spring) {
             showNowPlaying = true
@@ -340,6 +371,8 @@ struct MusicSpaceView: View {
         withAnimation(reduceMotion ? nil : MusicMotion.spring) {
             showNowPlaying = false
         }
+        // 关闭事务里立刻恢复源 cell 的 matchedGeometryEffect（与旧行为一致）。
+        heroState.hiddenTrackID = nil
         scheduleHeroCleanup()
     }
 
@@ -347,7 +380,7 @@ struct MusicSpaceView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
             guard !self.showNowPlaying else { return }
             self.nowPlayingHeroFromLibrary = false
-            self.heroHiddenTrackID = nil
+            self.heroState.hiddenTrackID = nil
             self.nowPlayingHeroTrackID = nil
         }
     }
@@ -361,6 +394,7 @@ struct MusicSpaceView: View {
                         showNowPlaying = false
                         selectedTab = tab
                     }
+                    heroState.hiddenTrackID = nil
                     selectedAlbum = nil
                     scheduleHeroCleanup()
                 } else {
@@ -378,6 +412,7 @@ struct MusicSpaceView: View {
             withAnimation(reduceMotion ? nil : MusicMotion.spring) {
                 showNowPlaying = false
             }
+            heroState.hiddenTrackID = nil
             scheduleHeroCleanup()
         }
         onExit()

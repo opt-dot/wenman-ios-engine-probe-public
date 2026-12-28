@@ -224,14 +224,10 @@ struct MusicArtworkView: View {
         maxPixelSize: Int
     ) -> String {
         let sizeSuffix = "-px\(maxPixelSize)"
-        if let coverThumb, !coverThumb.isEmpty {
-            return "data-\(coverThumb.count)-\(coverThumb.prefix(48))-\(coverThumb.suffix(32))\(sizeSuffix)"
-        }
-        if let localURL {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            return "file-\(localURL.path)-\(size)-\(Int64(mtime))\(sizeSuffix)"
+        // 走 ArtworkSourceCatalog：本地文件只在首次访问时 stat 一次，
+        // 不在每次 body / 每次 .task(id:) 里反复 attributesOfItem。
+        if let base = ArtworkSourceCatalog.shared.baseKey(coverThumb: coverThumb, localURL: localURL) {
+            return "\(base)\(sizeSuffix)"
         }
         return "fallback-\(title)\(sizeSuffix)"
     }
@@ -301,6 +297,50 @@ struct MusicArtworkView: View {
                     }
                 }
             }
+    }
+}
+
+/// 只观察“当前曲目 id”的小视图：曲库行/网格用它拿 isCurrent，
+/// 曲库页整页不再直接观察 AudioPlayerController。
+struct MusicTrackPlaybackStateReader<Content: View>: View {
+    @ObservedObject var state: MusicPlaybackStateRelay
+    let trackID: String
+    let content: (Bool) -> Content
+
+    init(
+        state: MusicPlaybackStateRelay,
+        trackID: String,
+        @ViewBuilder content: @escaping (Bool) -> Content
+    ) {
+        self.state = state
+        self.trackID = trackID
+        self.content = content
+    }
+
+    var body: some View {
+        content(state.currentID == trackID)
+    }
+}
+
+/// 只观察 hero 源隐藏状态的小视图：播放页打开时只让源 cell 自己隐藏，
+/// 不通过 MusicHomeView 参数触发整页重算。
+struct MusicHeroSourceStateReader<Content: View>: View {
+    @ObservedObject var hero: MusicHeroState
+    let trackID: String
+    let content: (Bool) -> Content
+
+    init(
+        hero: MusicHeroState,
+        trackID: String,
+        @ViewBuilder content: @escaping (Bool) -> Content
+    ) {
+        self.hero = hero
+        self.trackID = trackID
+        self.content = content
+    }
+
+    var body: some View {
+        content(hero.hiddenTrackID == trackID)
     }
 }
 

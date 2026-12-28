@@ -37,6 +37,17 @@ final class LocalAudioStore: ObservableObject {
         records.map { MusicTrack(local: $0, rootURL: rootURL) }
     }
 
+    /// 本地曲库记录集合的轻量签名：供 MusicHomeView 的 onChange / 快照缓存判断
+    /// 是否需要重建（不参与任何界面展示，也不需要遍历所有曲目字段）。
+    var revisionSignature: Int {
+        var hasher = Hasher()
+        hasher.combine(records.count)
+        for record in records {
+            hasher.combine(record.id)
+        }
+        return hasher.finalize()
+    }
+
     func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true

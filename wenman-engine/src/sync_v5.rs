@@ -918,6 +918,26 @@ pub(crate) fn handle_action(action: &str, request: &Value) -> Result<Value, Stri
             let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
             crate::sync_v5_read::library_works(&data_dir)
         }
+        "v5_revisions" => {
+            let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
+            crate::sync_v5_read::revisions(&data_dir)
+        }
+        "v5_audio_revision" => {
+            let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
+            crate::sync_v5_read::audio_revision(&data_dir)
+        }
+        "v5_library_revision" => {
+            let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
+            crate::sync_v5_read::library_revision(&data_dir)
+        }
+        "v5_video_revision" => {
+            let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
+            crate::sync_v5_read::video_revision(&data_dir)
+        }
+        "v5_ai_revision" => {
+            let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
+            crate::sync_v5_read::ai_revision(&data_dir)
+        }
         "v5_library_work_detail" => {
             let work_id = request
                 .get("work_id")
@@ -939,8 +959,12 @@ pub(crate) fn handle_action(action: &str, request: &Value) -> Result<Value, Stri
             crate::sync_v5_read::audio_album(&data_dir, album_id)
         }
         "v5_audio_tracks" => {
+            let include_lyrics = request
+                .get("include_lyrics")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let (_, data_dir) = crate::telegram::v5_client_and_data_dir()?;
-            crate::sync_v5_read::audio_tracks(&data_dir)
+            crate::sync_v5_read::audio_tracks(&data_dir, include_lyrics)
         }
         "v5_audio_lyrics" => {
             let track_id = request.get("track_id").and_then(Value::as_str);

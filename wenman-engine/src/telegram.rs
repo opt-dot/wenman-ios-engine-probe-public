@@ -3237,21 +3237,120 @@ fn reader_storage_usage_sync() -> Result<Value, String> {
     }))
 }
 
-/// 清理本次使用产生的临时内容缓存：
-/// - remote_pages：漫画阅读页缓存；
-/// - video_chunks：视频流分片缓存（视频正在播放时跳过，避免打断当前播放）。
+/// 漫画页缓存 / 视频分片缓存的持久化预算与过期时间。
+/// 这两类缓存不再按启动/切后台清空，只按“超过 max age 或超出容量预算的最旧文件”
+/// 做 LRU 淘汰；正在播放的视频分片目录整个跳过。
+const REMOTE_PAGE_CACHE_BUDGET_BYTES: u64 = 400 * 1024 * 1024;
+const REMOTE_PAGE_CACHE_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+const VIDEO_CHUNK_CACHE_BUDGET_BYTES: u64 = 400 * 1024 * 1024;
+const VIDEO_CHUNK_CACHE_MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+
+fn collect_prune_files(dir: &Path, out: &mut Vec<(PathBuf, SystemTime, u64)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_prune_files(&path, out);
+        } else if meta.is_file() {
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            out.push((path, modified, meta.len()));
+        }
+    }
+}
+
+fn remove_empty_cache_dirs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            remove_empty_cache_dirs(&path);
+            let empty = std::fs::read_dir(&path)
+                .map(|mut items| items.next().is_none())
+                .unwrap_or(false);
+            if empty {
+                let _ = std::fs::remove_dir(&path);
+            }
+        }
+    }
+}
+
+/// 持久化 LRU 清理：先删超过 max_age 的文件，再按最旧修改时间删到容量预算内。
+/// 返回删除的字节数。
+fn prune_cache_directory_lru(dir: &Path, budget_bytes: u64, max_age_secs: u64) -> u64 {
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    collect_prune_files(dir, &mut files);
+    if files.is_empty() {
+        return 0;
+    }
+    let now = SystemTime::now();
+    let mut removed = 0u64;
+    let mut kept: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    for (path, modified, size) in files {
+        let age = now.duration_since(modified).unwrap_or_default();
+        if age.as_secs() > max_age_secs {
+            if std::fs::remove_file(&path).is_ok() {
+                removed += size;
+                continue;
+            }
+        }
+        kept.push((path, modified, size));
+    }
+    let mut total: u64 = kept.iter().map(|(_, _, size)| *size).sum();
+    if total > budget_bytes {
+        kept.sort_by(|lhs, rhs| lhs.1.cmp(&rhs.1));
+        for (path, _, size) in kept {
+            if total <= budget_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+                removed += size;
+            }
+        }
+    }
+    remove_empty_cache_dirs(dir);
+    removed
+}
+
+/// 内容缓存维护：
+/// - 默认 `maintenance`：只按容量/时间淘汰 `remote_pages` 与 `video_chunks`，
+///   常用漫画页/视频分片在重启、切后台后继续命中，不再每次冷加载；
+/// - `mode: "full"`：整目录清空（保留给显式的手动清理入口）；
+/// - 视频正在播放时整个 video_chunks 跳过，避免打断当前播放。
 /// 封面、名称索引、已下载的漫画/视频备份都不在这里删除。
-fn session_cache_cleanup_sync() -> Result<Value, String> {
+fn session_cache_cleanup_sync(request: &Value) -> Result<Value, String> {
     let state = current_state()?;
     let data_dir = state.config.data_dir.clone();
+    let full = request
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(|mode| mode == "full")
+        .unwrap_or(false);
     let page_dir = data_dir.join(REMOTE_PAGE_CACHE_DIR);
     let video_dir = data_dir.join(VIDEO_HTTP_CHUNK_CACHE_DIR);
-    let page_bytes = dir_size(&page_dir);
+    let page_bytes;
     {
         let _guard = PAGE_CACHE_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = std::fs::remove_dir_all(&page_dir);
+        page_bytes = if full {
+            let bytes = dir_size(&page_dir);
+            let _ = std::fs::remove_dir_all(&page_dir);
+            bytes
+        } else {
+            prune_cache_directory_lru(
+                &page_dir,
+                REMOTE_PAGE_CACHE_BUDGET_BYTES,
+                REMOTE_PAGE_CACHE_MAX_AGE_SECS,
+            )
+        };
     }
     let video_active = video_http_handle_slot()
         .lock()
@@ -3259,10 +3358,8 @@ fn session_cache_cleanup_sync() -> Result<Value, String> {
         .is_some();
     let video_bytes = if video_active {
         0
-    } else {
-        dir_size(&video_dir)
-    };
-    if !video_active {
+    } else if full {
+        let bytes = dir_size(&video_dir);
         let stray_prefetch = video_http_prefetch_handle_slot()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3274,11 +3371,19 @@ fn session_cache_cleanup_sync() -> Result<Value, String> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         let _ = std::fs::remove_dir_all(&video_dir);
-    }
+        bytes
+    } else {
+        prune_cache_directory_lru(
+            &video_dir,
+            VIDEO_CHUNK_CACHE_BUDGET_BYTES,
+            VIDEO_CHUNK_CACHE_MAX_AGE_SECS,
+        )
+    };
     Ok(json!({
         "page_cache_bytes_removed": page_bytes,
         "video_cache_bytes_removed": video_bytes,
         "video_cache_skipped": video_active,
+        "mode": if full { "full" } else { "maintenance" },
     }))
 }
 
@@ -5740,7 +5845,7 @@ fn handle_action(request: &Value) -> Result<Value, String> {
             let _guard = lock_ops();
             to_value(reader_storage_usage_sync()?)
         }
-        "session_cache_cleanup" => to_value(session_cache_cleanup_sync()?),
+        "session_cache_cleanup" => to_value(session_cache_cleanup_sync(request)?),
         "ai_sync_list" => {
             let _guard = lock_ops();
             to_value(ai_sync_list_sync()?)

@@ -13,11 +13,187 @@
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use wenman_core::store;
 
 fn open_db(data_dir: &Path) -> Result<Connection, String> {
     store::open_db(&data_dir.join("wenman.db")).map_err(|error| format!("打开业务库失败：{error}"))
+}
+
+// ---------------------------------------------------------------------------
+// revision 与按 revision 的读缓存
+//
+// Swift 侧每 4s/90s 不再无条件全量重载：先调 `v5_revisions` 取四个域的轻量
+// revision（只做 COUNT/MAX/SUM 聚合），没变化就直接跳过。引擎侧纯读 action
+// 仍按 revision 缓存最终 JSON，即使有人绕过 Swift 门控直接调用也不会重复
+// 做 N+1 查询与序列化。缓存只在进程生命周期内有效，键里带上 data_dir。
+// ---------------------------------------------------------------------------
+
+fn read_cache_slot() -> &'static Mutex<HashMap<String, (String, Value)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, Value)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_json_lookup(key: &str, revision: &str) -> Option<Value> {
+    let guard = read_cache_slot().lock().ok()?;
+    let (cached_revision, value) = guard.get(key)?;
+    if cached_revision == revision {
+        Some(value.clone())
+    } else {
+        None
+    }
+}
+
+fn cached_json_store(key: String, revision: &str, value: &Value) {
+    if let Ok(mut guard) = read_cache_slot().lock() {
+        if guard.len() > 4096 {
+            guard.clear();
+        }
+        guard.insert(key, (revision.to_string(), value.clone()));
+    }
+}
+
+/// 按 revision 缓存一个 JSON 结果：revision 相同直接返回缓存值，否则重算。
+pub(crate) fn cached_json<F>(cache_key: String, revision: &str, build: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Result<Value, String>,
+{
+    if let Some(value) = cached_json_lookup(&cache_key, revision) {
+        return Ok(value);
+    }
+    let value = build()?;
+    cached_json_store(cache_key, revision, &value);
+    Ok(value)
+}
+
+/// 按 revision 缓存一段文本（AI 章节/目录正文）。
+pub(crate) fn cached_text<F>(cache_key: String, revision: &str, build: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    if let Some(Value::String(text)) = cached_json_lookup(&cache_key, revision) {
+        return Ok(text);
+    }
+    let text = build()?;
+    cached_json_store(cache_key, revision, &Value::String(text.clone()));
+    Ok(text)
+}
+
+fn revision_token(conn: &Connection, parts: &[&str]) -> String {
+    let mut token = String::new();
+    for sql in parts {
+        let value: i64 = conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0);
+        if !token.is_empty() {
+            token.push('|');
+        }
+        token.push_str(&value.to_string());
+    }
+    token
+}
+
+/// audio 域 revision：专辑/曲目行数、最大 updated_at、删除数与曲目总大小。
+pub(crate) fn audio_revision_token(conn: &Connection) -> String {
+    revision_token(
+        conn,
+        &[
+            "SELECT COUNT(*) FROM audio_works",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM audio_works",
+            "SELECT COUNT(*) FROM audio_works WHERE deleted_at IS NOT NULL",
+            "SELECT COUNT(*) FROM audio_assets",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM audio_assets",
+            "SELECT COUNT(*) FROM audio_assets WHERE deleted_at IS NOT NULL",
+            "SELECT CAST(COALESCE(SUM(file_size), 0) AS INTEGER) FROM audio_assets",
+        ],
+    )
+}
+
+/// library 域 revision：作品/卷/资产行数、最大 updated_at 与删除数。
+pub(crate) fn library_revision_token(conn: &Connection) -> String {
+    revision_token(
+        conn,
+        &[
+            "SELECT COUNT(*) FROM works",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM works",
+            "SELECT COUNT(*) FROM works WHERE deleted_at IS NOT NULL",
+            "SELECT COUNT(*) FROM volumes",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM volumes",
+            "SELECT COUNT(*) FROM volumes WHERE deleted_at IS NOT NULL",
+            "SELECT COUNT(*) FROM assets",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM assets",
+            "SELECT COUNT(*) FROM assets WHERE deleted_at IS NOT NULL",
+        ],
+    )
+}
+
+/// video 域 revision：视频/分片/本地状态/共享活动/进度/本机播放寄存器。
+/// 表缺失（老库）时 query_row 失败按 0 计，不会让整个 revision 失败。
+pub(crate) fn video_revision_token(conn: &Connection) -> String {
+    revision_token(
+        conn,
+        &[
+            "SELECT COUNT(*) FROM sync_video",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM sync_video",
+            "SELECT COUNT(*) FROM sync_video_part",
+            "SELECT COUNT(*) FROM sync_video_local",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM sync_video_local",
+            "SELECT COUNT(*) FROM sync_v5_video_activity",
+            "SELECT CAST(COALESCE(SUM(updated_at), 0) AS INTEGER) FROM sync_v5_video_activity",
+            "SELECT COUNT(*) FROM sync_v5_video_progress",
+            "SELECT CAST(COALESCE(SUM(updated_at), 0) AS INTEGER) FROM sync_v5_video_progress",
+            "SELECT COUNT(*) FROM sync_video_play",
+            "SELECT COUNT(*) FROM sync_video_views",
+        ],
+    )
+}
+
+/// AI 域 revision：项目/章节行数、最大 updated_at、项目 rev 之和与墓碑。
+pub(crate) fn ai_revision_token(conn: &Connection) -> String {
+    revision_token(
+        conn,
+        &[
+            "SELECT COUNT(*) FROM ai_projects",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM ai_projects",
+            "SELECT CAST(COALESCE(SUM(rev), 0) AS INTEGER) FROM ai_projects",
+            "SELECT COUNT(*) FROM ai_chapters",
+            "SELECT CAST(COALESCE(MAX(updated_at), 0) AS INTEGER) FROM ai_chapters",
+            "SELECT COUNT(*) FROM ai_tombstones",
+            "SELECT CAST(COALESCE(MAX(at), 0) AS INTEGER) FROM ai_tombstones",
+        ],
+    )
+}
+
+/// 一次调用返回四个域的 revision，供 Swift 端刷新门控使用。
+pub(crate) fn revisions(data_dir: &Path) -> Result<Value, String> {
+    let conn = open_db(data_dir)?;
+    Ok(json!({
+        "audio": audio_revision_token(&conn),
+        "library": library_revision_token(&conn),
+        "video": video_revision_token(&conn),
+        "ai": ai_revision_token(&conn),
+    }))
+}
+
+pub(crate) fn audio_revision(data_dir: &Path) -> Result<Value, String> {
+    let conn = open_db(data_dir)?;
+    Ok(json!({ "revision": audio_revision_token(&conn) }))
+}
+
+pub(crate) fn library_revision(data_dir: &Path) -> Result<Value, String> {
+    let conn = open_db(data_dir)?;
+    Ok(json!({ "revision": library_revision_token(&conn) }))
+}
+
+pub(crate) fn video_revision(data_dir: &Path) -> Result<Value, String> {
+    let conn = open_db(data_dir)?;
+    Ok(json!({ "revision": video_revision_token(&conn) }))
+}
+
+pub(crate) fn ai_revision(data_dir: &Path) -> Result<Value, String> {
+    let conn = open_db(data_dir)?;
+    Ok(json!({ "revision": ai_revision_token(&conn) }))
 }
 
 fn open_ai_db(data_dir: &Path) -> Result<Connection, String> {
@@ -164,7 +340,6 @@ fn work_counts(conn: &Connection, work_id: i64, work_title: &str) -> Result<Work
 }
 
 fn work_row_to_view(
-    data_dir: &Path,
     conn: &Connection,
     id: i64,
     work_type: &str,
@@ -196,8 +371,7 @@ fn work_row_to_view(
     }))
 }
 
-fn library_index(data_dir: &Path) -> Result<Value, String> {
-    let conn = open_db(data_dir)?;
+fn library_index(conn: &Connection) -> Result<Value, String> {
     let mut works = Vec::new();
     let mut albums = 0i64;
     let mut tracks = 0i64;
@@ -224,12 +398,11 @@ fn library_index(data_dir: &Path) -> Result<Value, String> {
             let (id, work_type, title, author, cover_path, metadata_json) =
                 row.map_err(|error| format!("读取书库行失败：{error}"))?;
             // v5.1 本地书架：无任何远程可读资产的 local-only 作品不进手机书架。
-            if work_remote_asset_count(&conn, id)? == 0 {
+            if work_remote_asset_count(conn, id)? == 0 {
                 continue;
             }
             works.push(work_row_to_view(
-                data_dir,
-                &conn,
+                conn,
                 id,
                 &work_type,
                 &title,
@@ -264,7 +437,10 @@ fn library_index(data_dir: &Path) -> Result<Value, String> {
 }
 
 pub(crate) fn library_works(data_dir: &Path) -> Result<Value, String> {
-    library_index(data_dir)
+    let conn = open_db(data_dir)?;
+    let revision = library_revision_token(&conn);
+    let cache_key = format!("{}|library_works", data_dir.display());
+    cached_json(cache_key, &revision, || library_index(&conn))
 }
 
 struct AssetRow {
@@ -503,30 +679,36 @@ fn audio_album_id(album: &AlbumRow) -> String {
     }
 }
 
-fn audio_album_summary(
-    data_dir: &Path,
-    conn: &Connection,
-    album: &AlbumRow,
-) -> Result<Value, String> {
-    let track_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM audio_assets WHERE audio_work_id = ?1 AND deleted_at IS NULL",
-            [album.id],
-            |row| row.get(0),
+/// 一次聚合查询拿到所有专辑的曲目数与总时长，替代每张专辑两条 COUNT/SUM（N+1）。
+fn load_album_stats(conn: &Connection) -> Result<HashMap<i64, (i64, f64)>, String> {
+    let mut statement = conn
+        .prepare(
+            "SELECT audio_work_id, COUNT(*), COALESCE(SUM(duration_secs), 0)
+               FROM audio_assets WHERE deleted_at IS NULL GROUP BY audio_work_id",
         )
-        .unwrap_or(0);
-    let total_duration: f64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(duration_secs), 0) FROM audio_assets
-              WHERE audio_work_id = ?1 AND deleted_at IS NULL",
-            [album.id],
-            |row| row.get(0),
-        )
-        .unwrap_or(0.0);
+        .map_err(|error| format!("准备音频统计查询失败：{error}"))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, f64>(2)?,
+            ))
+        })
+        .map_err(|error| format!("查询音频统计失败：{error}"))?;
+    let mut stats = HashMap::new();
+    for row in rows {
+        let (album_id, count, duration) =
+            row.map_err(|error| format!("读取音频统计失败：{error}"))?;
+        stats.insert(album_id, (count, duration));
+    }
+    Ok(stats)
+}
+
+fn audio_album_summary(album: &AlbumRow, track_count: i64, total_duration: f64) -> Value {
     // v5.1 单源原图：DTO 只给 `cover_path`（音频桥按内容寻址落盘的本地原图文件），
     // 不再生成/下发 160px `cover_thumb`；UI 读同一个本地文件自行缩放。
-    let _ = data_dir;
-    Ok(json!({
+    json!({
         "album_id": audio_album_id(album),
         "title": album.title,
         "content_kind": album.content_kind,
@@ -537,10 +719,15 @@ fn audio_album_summary(
         "cover_path": album.cover_path,
         "track_count": track_count,
         "total_duration_secs": total_duration,
-    }))
+    })
 }
 
-fn audio_track_view(album: &AlbumRow, album_id: &str, row: &rusqlite::Row<'_>) -> Result<Value, String> {
+fn audio_track_view(
+    album: &AlbumRow,
+    album_id: &str,
+    row: &rusqlite::Row<'_>,
+    include_lyrics: bool,
+) -> Result<Value, String> {
     let track_id: String = row
         .get::<_, Option<String>>(0)
         .map_err(|error| format!("读取曲目 uid 失败：{error}"))?
@@ -564,7 +751,11 @@ fn audio_track_view(album: &AlbumRow, album_id: &str, row: &rusqlite::Row<'_>) -
     let file_size: i64 = row.get(12).unwrap_or(0);
     let remote_channel_id: Option<i64> = row.get(13).ok().flatten();
     let remote_message_id: Option<i64> = row.get(14).ok().flatten();
-    let lyrics: Option<String> = row.get(15).ok().flatten();
+    let lyrics: Option<String> = if include_lyrics {
+        row.get(15).ok().flatten()
+    } else {
+        None
+    };
     let song_key: Option<String> = row.get(16).ok().flatten();
     let source_preferred: bool = row.get::<_, Option<i64>>(17).ok().flatten().unwrap_or(0) != 0;
     let local_path: Option<String> = row.get(18).ok().flatten();
@@ -572,7 +763,7 @@ fn audio_track_view(album: &AlbumRow, album_id: &str, row: &rusqlite::Row<'_>) -
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_uppercase());
-    Ok(json!({
+    let mut view = json!({
         "uid": if track_id.is_empty() { Value::Null } else { json!(track_id) },
         "song_key": song_key,
         "source_preferred": source_preferred,
@@ -599,10 +790,17 @@ fn audio_track_view(album: &AlbumRow, album_id: &str, row: &rusqlite::Row<'_>) -
         "year": album.year,
         "genre": album.genre,
         "ambient_color": album.ambient_color,
-        "lyrics": lyrics,
         "local_path": local_path,
         "cover_path": album.cover_path,
-    }))
+    });
+    // 列表 DTO 默认不带歌词：旧实现每次刷新序列化 ~0.5MB 歌词、Swift 解码后全部丢弃；
+    // 歌词由 `v5_audio_lyrics` 按需读取（Swift 侧也有缓存）。
+    if include_lyrics {
+        if let Some(map) = view.as_object_mut() {
+            map.insert("lyrics".to_string(), json!(lyrics));
+        }
+    }
+    Ok(view)
 }
 
 fn load_album_rows(conn: &Connection) -> Result<Vec<AlbumRow>, String> {
@@ -640,66 +838,96 @@ fn tracks_for_album(
     conn: &Connection,
     album: &AlbumRow,
     album_id: &str,
+    include_lyrics: bool,
 ) -> Result<Vec<Value>, String> {
+    let lyrics_column = if include_lyrics {
+        "lyrics"
+    } else {
+        "NULL AS lyrics"
+    };
+    let sql = format!(
+        "SELECT uid, id, file_name, title, artist, disc_no, track_no,
+                duration_secs, sample_rate, bit_depth, channels, bitrate_kbps,
+                file_size, remote_channel_id, remote_message_id, {lyrics_column}, song_key,
+                source_preferred, local_path
+           FROM audio_assets
+          WHERE audio_work_id = ?1 AND deleted_at IS NULL
+          ORDER BY IFNULL(disc_no, 9999), IFNULL(track_no, 9999), file_name"
+    );
     let mut statement = conn
-        .prepare(
-            "SELECT uid, id, file_name, title, artist, disc_no, track_no,
-                    duration_secs, sample_rate, bit_depth, channels, bitrate_kbps,
-                    file_size, remote_channel_id, remote_message_id, lyrics, song_key,
-                    source_preferred, local_path
-               FROM audio_assets
-              WHERE audio_work_id = ?1 AND deleted_at IS NULL
-              ORDER BY IFNULL(disc_no, 9999), IFNULL(track_no, 9999), file_name",
-        )
+        .prepare(&sql)
         .map_err(|error| format!("准备曲目查询失败：{error}"))?;
     let mut rows = statement
         .query([album.id])
         .map_err(|error| format!("查询曲目失败：{error}"))?;
     let mut tracks = Vec::new();
     while let Some(row) = rows.next().map_err(|error| format!("读取曲目失败：{error}"))? {
-        tracks.push(audio_track_view(album, album_id, &row)?);
+        tracks.push(audio_track_view(album, album_id, &row, include_lyrics)?);
     }
     Ok(tracks)
 }
 
 pub(crate) fn audio_library(data_dir: &Path) -> Result<Value, String> {
     let conn = open_db(data_dir)?;
-    let rows = load_album_rows(&conn)?;
-    let mut albums = Vec::new();
-    for album in &rows {
-        albums.push(audio_album_summary(data_dir, &conn, album)?);
-    }
-    Ok(json!({ "found": true, "albums": albums }))
+    let revision = audio_revision_token(&conn);
+    let cache_key = format!("{}|audio_library", data_dir.display());
+    cached_json(cache_key, &revision, || {
+        let rows = load_album_rows(&conn)?;
+        let stats = load_album_stats(&conn)?;
+        let mut albums = Vec::with_capacity(rows.len());
+        for album in &rows {
+            let (track_count, total_duration) =
+                stats.get(&album.id).copied().unwrap_or((0, 0.0));
+            albums.push(audio_album_summary(album, track_count, total_duration));
+        }
+        Ok(json!({ "found": true, "albums": albums }))
+    })
 }
 
 pub(crate) fn audio_album(data_dir: &Path, album_id: &str) -> Result<Value, String> {
     let conn = open_db(data_dir)?;
-    let rows = load_album_rows(&conn)?;
-    let Some(album) = rows
-        .iter()
-        .find(|album| audio_album_id(album) == album_id || album.id.to_string() == album_id)
-    else {
-        return Err(format!("找不到专辑：{album_id}"));
-    };
-    let id = audio_album_id(album);
-    let summary = audio_album_summary(data_dir, &conn, album)?;
-    let tracks = tracks_for_album(&conn, album, &id)?;
-    let mut detail = summary;
-    if let Some(map) = detail.as_object_mut() {
-        map.insert("tracks".to_string(), json!(tracks));
-    }
-    Ok(detail)
+    let revision = audio_revision_token(&conn);
+    let cache_key = format!("{}|audio_album|{}", data_dir.display(), album_id);
+    cached_json(cache_key, &revision, || {
+        let rows = load_album_rows(&conn)?;
+        let Some(album) = rows
+            .iter()
+            .find(|album| audio_album_id(album) == album_id || album.id.to_string() == album_id)
+        else {
+            return Err(format!("找不到专辑：{album_id}"));
+        };
+        let id = audio_album_id(album);
+        let stats = load_album_stats(&conn)?;
+        let (track_count, total_duration) =
+            stats.get(&album.id).copied().unwrap_or((0, 0.0));
+        let summary = audio_album_summary(album, track_count, total_duration);
+        // 专辑详情 DTO 的曲目同样没有 lyrics 字段，列表不携带歌词；歌词单独按需取。
+        let tracks = tracks_for_album(&conn, album, &id, false)?;
+        let mut detail = summary;
+        if let Some(map) = detail.as_object_mut() {
+            map.insert("tracks".to_string(), json!(tracks));
+        }
+        Ok(detail)
+    })
 }
 
-pub(crate) fn audio_tracks(data_dir: &Path) -> Result<Value, String> {
+pub(crate) fn audio_tracks(data_dir: &Path, include_lyrics: bool) -> Result<Value, String> {
     let conn = open_db(data_dir)?;
-    let rows = load_album_rows(&conn)?;
-    let mut tracks = Vec::new();
-    for album in &rows {
-        let id = audio_album_id(album);
-        tracks.extend(tracks_for_album(&conn, album, &id)?);
-    }
-    Ok(json!(tracks))
+    let revision = audio_revision_token(&conn);
+    let cache_key = format!(
+        "{}|audio_tracks|{}",
+        data_dir.display(),
+        if include_lyrics { "lyrics" } else { "list" }
+    );
+    cached_json(cache_key, &revision, || {
+        let rows = load_album_rows(&conn)?;
+        let mut tracks = Vec::new();
+        for album in &rows {
+            let id = audio_album_id(album);
+            tracks.extend(tracks_for_album(&conn, album, &id, include_lyrics)?);
+        }
+        Ok(json!(tracks))
+    })
 }
 
 pub(crate) fn audio_lyrics(
@@ -709,44 +937,54 @@ pub(crate) fn audio_lyrics(
     track_index: Option<usize>,
 ) -> Result<Value, String> {
     let conn = open_db(data_dir)?;
-    let lyrics: Option<String> = if let Some(track_id) = track_id.filter(|value| !value.is_empty()) {
-        conn.query_row(
-            "SELECT lyrics FROM audio_assets
-              WHERE deleted_at IS NULL
-                AND (uid = ?1 OR CAST(id AS TEXT) = ?1 OR ('track-' || id) = ?1)
-              LIMIT 1",
-            [track_id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|error| format!("查询曲目歌词失败：{error}"))?
-        .flatten()
-    } else if let Some(album_id) = album_id {
-        let rows = load_album_rows(&conn)?;
-        let album = rows
-            .iter()
-            .find(|album| audio_album_id(album) == album_id || album.id.to_string() == album_id)
-            .ok_or_else(|| format!("找不到专辑：{album_id}"))?;
-        let index = track_index.unwrap_or(0);
-        let mut statement = conn
-            .prepare(
+    let revision = audio_revision_token(&conn);
+    let cache_key = format!(
+        "{}|audio_lyrics|{}|{}|{}",
+        data_dir.display(),
+        track_id.unwrap_or(""),
+        album_id.unwrap_or(""),
+        track_index.map(|value| value.to_string()).unwrap_or_default()
+    );
+    cached_json(cache_key, &revision, || {
+        let lyrics: Option<String> = if let Some(track_id) = track_id.filter(|value| !value.is_empty()) {
+            conn.query_row(
                 "SELECT lyrics FROM audio_assets
-                  WHERE audio_work_id = ?1 AND deleted_at IS NULL
-                  ORDER BY IFNULL(disc_no, 9999), IFNULL(track_no, 9999), file_name
-                  LIMIT 1 OFFSET ?2",
+                  WHERE deleted_at IS NULL
+                    AND (uid = ?1 OR CAST(id AS TEXT) = ?1 OR ('track-' || id) = ?1)
+                  LIMIT 1",
+                [track_id],
+                |row| row.get(0),
             )
-            .map_err(|error| format!("准备歌词查询失败：{error}"))?;
-        statement
-            .query_row(rusqlite::params![album.id, index as i64], |row| row.get(0))
             .optional()
             .map_err(|error| format!("查询曲目歌词失败：{error}"))?
             .flatten()
-    } else {
-        None
-    };
-    Ok(json!({
-        "lyrics": lyrics.and_then(|text| (!text.trim().is_empty()).then_some(text)),
-    }))
+        } else if let Some(album_id) = album_id {
+            let rows = load_album_rows(&conn)?;
+            let album = rows
+                .iter()
+                .find(|album| audio_album_id(album) == album_id || album.id.to_string() == album_id)
+                .ok_or_else(|| format!("找不到专辑：{album_id}"))?;
+            let index = track_index.unwrap_or(0);
+            let mut statement = conn
+                .prepare(
+                    "SELECT lyrics FROM audio_assets
+                      WHERE audio_work_id = ?1 AND deleted_at IS NULL
+                      ORDER BY IFNULL(disc_no, 9999), IFNULL(track_no, 9999), file_name
+                      LIMIT 1 OFFSET ?2",
+                )
+                .map_err(|error| format!("准备歌词查询失败：{error}"))?;
+            statement
+                .query_row(rusqlite::params![album.id, index as i64], |row| row.get(0))
+                .optional()
+                .map_err(|error| format!("查询曲目歌词失败：{error}"))?
+                .flatten()
+        } else {
+            None
+        };
+        Ok(json!({
+            "lyrics": lyrics.and_then(|text| (!text.trim().is_empty()).then_some(text)),
+        }))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -755,6 +993,12 @@ pub(crate) fn audio_lyrics(
 
 pub(crate) fn video_list(data_dir: &Path) -> Result<Value, String> {
     let conn = open_db(data_dir)?;
+    let revision = video_revision_token(&conn);
+    let cache_key = format!("{}|video_list", data_dir.display());
+    cached_json(cache_key, &revision, || video_list_build(&conn))
+}
+
+fn video_list_build(conn: &Connection) -> Result<Value, String> {
     // v5.2 共享视频活动（每视频一条）：观看数、最近播放、共享续播、置顶/隐藏。
     #[derive(Clone, Copy)]
     struct VideoActivityView {
@@ -1135,6 +1379,7 @@ pub(crate) fn ai_fetch(data_dir: &Path, project_id: &str) -> Result<Value, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1234,12 +1479,42 @@ mod tests {
         assert_eq!(album["tracks"][0]["track_id"], "uid-1");
         assert_eq!(album["tracks"][0]["remote_message_id"], 55);
         assert_eq!(album["tracks"][0]["format"], "FLAC");
-        let tracks = audio_tracks(&dir).unwrap();
+        let tracks = audio_tracks(&dir, false).unwrap();
         assert_eq!(tracks.as_array().unwrap().len(), 1);
+        assert!(
+            tracks[0].get("lyrics").is_none(),
+            "默认列表不携带被 Swift 丢弃的歌词字段"
+        );
+        let tracks_with_lyrics = audio_tracks(&dir, true).unwrap();
+        assert_eq!(tracks_with_lyrics[0]["lyrics"], "歌词");
         assert_eq!(
             audio_lyrics(&dir, Some("uid-1"), None, None).unwrap()["lyrics"],
             "歌词"
         );
+
+        // revision：四个域都能取到；数据变更后 audio revision 必须变化，
+        // 而读 action 的缓存结果随 revision 一起更新。
+        let before = revisions(&dir).unwrap();
+        for domain in ["audio", "library", "video", "ai"] {
+            assert!(
+                before[domain].as_str().map(|value| !value.is_empty()).unwrap_or(false),
+                "revision 缺少 {domain} 域"
+            );
+        }
+        let cached_album = audio_album(&dir, "album-uid-1").unwrap();
+        assert_eq!(cached_album["track_count"], 1);
+        let conn = open_db(&dir).unwrap();
+        conn.execute(
+            "UPDATE audio_assets SET duration_secs = 200.0, updated_at = updated_at + 1 WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+        let after = revisions(&dir).unwrap();
+        assert_ne!(before["audio"], after["audio"], "audio 数据变更后 revision 必须变化");
+        assert_eq!(before["library"], after["library"]);
+        let refreshed = audio_album(&dir, "album-uid-1").unwrap();
+        assert_eq!(refreshed["total_duration_secs"], 200.0);
 
         let videos = video_list(&dir).unwrap();
         let items = videos.as_array().unwrap();

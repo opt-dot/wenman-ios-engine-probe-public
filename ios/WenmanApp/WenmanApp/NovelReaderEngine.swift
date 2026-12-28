@@ -464,8 +464,17 @@ struct NovelScrollRequest: Equatable {
 
 struct NovelPaginationOutput {
     let attributed: [Int: NSAttributedString]
+    let keys: [Int: String]
     let ranges: [Int: [NSRange]]
     let lengths: [Int: Int]
+}
+
+/// 加载/错误状态单独放一个 ObservableObject：`loading.insert` / `errors[...] = ...`
+/// 只驱动订阅它的页脚/占位小视图，不再让整页正文 body 重算。
+@MainActor
+final class NovelReaderStatusRelay: ObservableObject {
+    @Published var loading: Set<Int> = []
+    @Published var errors: [Int: String] = [:]
 }
 
 @MainActor
@@ -481,12 +490,15 @@ final class NovelReaderViewModel: ObservableObject {
     let launch: NovelRemoteReaderLaunch
     let chapters: [NovelRemoteChapterRef]
     let chapterMessages: [String: NovelRemoteSyncItem]
+    let status = NovelReaderStatusRelay()
     let progressRelay = NovelReaderProgressRelay()
+
+    /// 兼容旧调用点的只读视图；发布源在 `status`，不经过 ViewModel 的 objectWillChange。
+    var loading: Set<Int> { status.loading }
+    var errors: [Int: String] { status.errors }
 
     @Published private(set) var loaded: [Int: NovelRemoteLoadedChapter] = [:]
     @Published private(set) var order: [Int] = []
-    @Published private(set) var loading: Set<Int> = []
-    @Published private(set) var errors: [Int: String] = [:]
     @Published private(set) var chapterIndex: Int
     @Published private(set) var pageList: [NovelPageRef] = []
     @Published private(set) var pageIndex: Int = 0
@@ -500,11 +512,18 @@ final class NovelReaderViewModel: ObservableObject {
 
     private var loadTasks: [Int: Task<NovelRemoteLoadedChapter?, Never>] = [:]
     private var attributedCache: [Int: NSAttributedString] = [:]
+    private var attributedKeys: [Int: String] = [:]
     private var pageRanges: [Int: [NSRange]] = [:]
     private var characterCounts: [Int: Int] = [:]
+    private var paragraphCache: [String: AttributedString] = [:]
+    private var paginatedOrder: [Int] = []
+    private var paginatedChapterKeys: [Int: String] = [:]
+    private var paginationLayoutKey = ""
     private var paginationTask: Task<Void, Never>?
     private var paginationGeneration = 0
     private var saveTask: Task<Void, Never>?
+    private var lastSaveAt: Date = .distantPast
+    private static let progressSaveInterval: TimeInterval = 1.0
     private var lastRelayPermille = -1
     private var lastSavedIndex = -1
     private var lastSavedPercent = -1.0
@@ -612,13 +631,28 @@ final class NovelReaderViewModel: ObservableObject {
     ) async -> NovelRemoteLoadedChapter? {
         guard chapters.indices.contains(index) else { return nil }
         if !forceRefresh, let existing = loaded[index] { return existing }
-        loading.insert(index)
-        errors.removeValue(forKey: index)
-        defer { loading.remove(index) }
+        status.loading.insert(index)
+        status.errors.removeValue(forKey: index)
+        defer { status.loading.remove(index) }
 
         let chapter = chapters[index]
+        // 章节正文缓存 key = chapter.id + chapter.hash（v5 的 hash 即 updated_at）：
+        // 重进阅读器、切章、上下章预取先命中内存/磁盘；内容更新时 hash 变化自动失效。
+        let cacheKey = NovelChapterCache.cacheKey(projectId: launch.projectId, chapter: chapter)
+        if !forceRefresh, let cacheKey {
+            if let cached = NovelChapterCache.shared.memoryValue(for: cacheKey) {
+                V5PerfCounters.bump("novel_chapter_memory_hit")
+                return acceptLoadedChapter(cached, index: index)
+            }
+            if let cached = await NovelChapterCache.shared.diskValue(for: cacheKey) {
+                guard !Task.isCancelled else { return nil }
+                V5PerfCounters.bump("novel_chapter_disk_hit")
+                return acceptLoadedChapter(cached, index: index)
+            }
+        }
+        V5PerfCounters.bump("novel_chapter_engine_fetch")
         guard let messageId = chapter.messageId ?? chapterMessages[chapter.id]?.messageId else {
-            errors[index] = "频道里没有这一章的正文，请返回书架下拉刷新后再试。"
+            status.errors[index] = "频道里没有这一章的正文，请返回书架下拉刷新后再试。"
             return nil
         }
         let result = await NovelRemoteCache.shared.messageText(
@@ -628,13 +662,13 @@ final class NovelReaderViewModel: ObservableObject {
         guard !Task.isCancelled else { return nil }
         switch result {
         case .failure(let error):
-            errors[index] = NovelRemoteErrorText.friendly(error.message)
+            status.errors[index] = NovelRemoteErrorText.friendly(error.message)
             return nil
         case .success(let text):
             guard let payload = NovelRemoteChapterParser.parse(text),
                 let content = payload.content
             else {
-                errors[index] = "这一章的正文格式无法识别。"
+                status.errors[index] = "这一章的正文格式无法识别。"
                 return nil
             }
             let manifestTitle = chapter.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -646,17 +680,59 @@ final class NovelReaderViewModel: ObservableObject {
                 heading: NovelRemoteChapterText.heading(no: chapter.no, title: title),
                 paragraphs: NovelRemoteChapterText.paragraphs(from: content)
             )
-            loaded[index] = chapterValue
-            errors.removeValue(forKey: index)
-            appendToWindowIfNeeded(index)
-            if options.mode == .paged {
-                schedulePagination(
-                    keepChapter: chapterIndex,
-                    keepPercent: percent
-                )
+            if let cacheKey {
+                NovelChapterCache.shared.store(chapterValue, for: cacheKey)
             }
-            return chapterValue
+            return acceptLoadedChapter(chapterValue, index: index)
         }
+    }
+
+    @discardableResult
+    private func acceptLoadedChapter(
+        _ chapterValue: NovelRemoteLoadedChapter,
+        index: Int
+    ) -> NovelRemoteLoadedChapter {
+        loaded[index] = chapterValue
+        status.errors.removeValue(forKey: index)
+        appendToWindowIfNeeded(index)
+        if options.mode == .paged {
+            schedulePagination(
+                keepChapter: chapterIndex,
+                keepPercent: percent
+            )
+        }
+        return chapterValue
+    }
+
+    /// 纵向滚动段落 AttributedString 缓存：key 含章节/段落/加粗/字号偏移与排版
+    /// 选项版本；options 或文字变化时 key 自动不同，不会读到旧排版。
+    func verticalParagraph(
+        chapterIndex: Int,
+        paragraphIndex: Int,
+        text: String,
+        options: NovelReaderOptions,
+        bold: Bool = false,
+        sizeDelta: Double = 0
+    ) -> AttributedString {
+        let key =
+            "\(chapterIndex)|\(paragraphIndex)|\(bold ? 1 : 0)|\(sizeDelta)|\(options.fontSize)|\(options.lineSpacing)|\(options.chineseFontID)|\(options.latinFontID)|\(text.count)|\(text.prefix(24))"
+        if let cached = paragraphCache[key] { return cached }
+        let attributed = NovelReaderTypography.swiftUI(
+            text,
+            options: NovelReaderTypography.options(
+                fontSize: options.fontSize,
+                lineSpacing: options.lineSpacing,
+                chineseFontID: options.chineseFontID,
+                latinFontID: options.latinFontID
+            ),
+            bold: bold,
+            sizeDelta: sizeDelta
+        )
+        if paragraphCache.count > 4096 {
+            paragraphCache.removeAll(keepingCapacity: true)
+        }
+        paragraphCache[key] = attributed
+        return attributed
     }
 
     private func appendToWindowIfNeeded(_ index: Int) {
@@ -682,7 +758,7 @@ final class NovelReaderViewModel: ObservableObject {
 
     @discardableResult
     func retryChapter(_ index: Int) async -> NovelRemoteLoadedChapter? {
-        errors.removeValue(forKey: index)
+        status.errors.removeValue(forKey: index)
         return await loadChapter(index, forceRefresh: true)
     }
 
@@ -717,7 +793,7 @@ final class NovelReaderViewModel: ObservableObject {
                 if chapters.indices.contains(afterNext), loaded[afterNext] == nil {
                     preload(afterNext)
                 }
-            } else if errors[next] == nil {
+            } else if status.errors[next] == nil {
                 preload(next)
             }
         }
@@ -725,7 +801,7 @@ final class NovelReaderViewModel: ObservableObject {
         // 读到当前窗口第一章的靠上位置时，向上接续上一章；加载成功会由
         // appendToWindowIfNeeded 插到 order 头部，视图层负责保持滚动锚点。
         if index == order.first, index > 0, clamped < 0.06,
-            loaded[index - 1] == nil, errors[index - 1] == nil
+            loaded[index - 1] == nil, status.errors[index - 1] == nil
         {
             preload(index - 1)
         }
@@ -786,7 +862,8 @@ final class NovelReaderViewModel: ObservableObject {
                 if self.options.mode == .paged {
                     await self.rebuildPagination(
                         keepChapter: self.chapterIndex,
-                        keepOffsetFraction: 1.0
+                        keepOffsetFraction: 1.0,
+                        forceRevision: true
                     )
                 }
                 if let firstNext = self.pageList.firstIndex(
@@ -805,7 +882,8 @@ final class NovelReaderViewModel: ObservableObject {
                 if self.options.mode == .paged {
                     await self.rebuildPagination(
                         keepChapter: previous,
-                        keepOffsetFraction: 1.0
+                        keepOffsetFraction: 1.0,
+                        forceRevision: true
                     )
                 }
                 if let lastPrevious = self.pageList.lastIndex(
@@ -828,10 +906,17 @@ final class NovelReaderViewModel: ObservableObject {
         }
     }
 
-    /// 后台重排全部已加载章节；完成后按章内字符偏移定位当前页。
+    /// 后台重排已加载章节；完成后按章内字符偏移定位当前页。
+    ///
+    /// 增量策略：分页结果按 `chapterId+hash+字体/字号/行距+页面尺寸` 记入
+    /// `NovelPaginationMemo`（跨阅读器会话复用）；会话内已分页章节只要 key 不变
+    /// 就复用已构建的 attributed 与 ranges，只为新追加的章节跑 CoreText。
+    /// `paginationRevision` 只在“版式变化 / 已有章节内容或顺序被移除 / 显式要求”
+    /// 时递增——仅仅在尾部/头部追加新章不会替换 UIPageViewController 当前页控制器。
     func rebuildPagination(
         keepChapter: Int,
-        keepOffsetFraction: Double
+        keepOffsetFraction: Double,
+        forceRevision: Bool = false
     ) async {
         guard options.mode == .paged else {
             pageList = []
@@ -842,41 +927,95 @@ final class NovelReaderViewModel: ObservableObject {
         let snapshotLoaded = loaded
         let opts = options
         let size = pageSize
+        let typographyOptions = NovelReaderTypography.options(
+            fontSize: opts.fontSize,
+            lineSpacing: opts.lineSpacing,
+            chineseFontID: opts.chineseFontID,
+            latinFontID: opts.latinFontID
+        )
+        let layoutKey =
+            "\(opts.fontSize)|\(opts.lineSpacing)|\(opts.chineseFontID)|\(opts.latinFontID)|\(Int(size.width.rounded()))x\(Int(size.height.rounded()))"
+        let existingAttributed = attributedCache
+        let existingKeys = attributedKeys
+        let existingRanges = pageRanges
         paginationGeneration += 1
         let generation = paginationGeneration
         let result = await Task.detached(priority: .userInitiated) {
             () -> NovelPaginationOutput in
             var attributed: [Int: NSAttributedString] = [:]
+            var keys: [Int: String] = [:]
             var ranges: [Int: [NSRange]] = [:]
             var lengths: [Int: Int] = [:]
             for index in snapshotOrder {
                 guard let chapter = snapshotLoaded[index] else { continue }
-                let string = NovelReaderTypography.chapterAttributedString(
-                    chapter: chapter,
-                    options: NovelReaderTypography.options(
-                        fontSize: opts.fontSize,
-                        lineSpacing: opts.lineSpacing,
-                        chineseFontID: opts.chineseFontID,
-                        latinFontID: opts.latinFontID
-                    )
-                )
-                attributed[index] = string
-                lengths[index] = string.length
-                ranges[index] = NovelReaderPagination.paginate(
-                    attributed: string,
+                let contentHash = chapter.hash.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sessionKey = "\(chapter.id)|\(contentHash.isEmpty ? "session" : contentHash)"
+                let memoKey = NovelPaginationMemo.key(
+                    chapterKey: sessionKey,
+                    options: typographyOptions,
                     pageSize: size
                 )
+                keys[index] = memoKey
+                let memoHit: (ranges: [NSRange], length: Int)? =
+                    contentHash.isEmpty
+                    ? nil
+                    : NovelPaginationMemo.shared.value(for: memoKey)
+                let string: NSAttributedString
+                if existingKeys[index] == memoKey, let reused = existingAttributed[index] {
+                    string = reused
+                } else {
+                    string = NovelReaderTypography.chapterAttributedString(
+                        chapter: chapter,
+                        options: typographyOptions
+                    )
+                }
+                attributed[index] = string
+                lengths[index] = string.length
+                if let memoHit {
+                    ranges[index] = memoHit.ranges
+                } else if existingKeys[index] == memoKey, let reused = existingRanges[index] {
+                    ranges[index] = reused
+                } else {
+                    let computed = NovelReaderPagination.paginate(
+                        attributed: string,
+                        pageSize: size
+                    )
+                    ranges[index] = computed
+                    if !contentHash.isEmpty {
+                        NovelPaginationMemo.shared.store(
+                            ranges: computed,
+                            length: string.length,
+                            for: memoKey
+                        )
+                    }
+                }
             }
             return NovelPaginationOutput(
                 attributed: attributed,
+                keys: keys,
                 ranges: ranges,
                 lengths: lengths
             )
         }.value
         guard generation == paginationGeneration else { return }
         attributedCache = result.attributed
+        attributedKeys = result.keys
         pageRanges = result.ranges
         characterCounts = result.lengths
+
+        let layoutChanged = layoutKey != paginationLayoutKey
+        let keptAllPrevious = paginatedOrder.allSatisfy { index in
+            snapshotOrder.contains(index)
+                && snapshotLoaded[index] != nil
+                && paginatedChapterKeys[index] == result.keys[index]
+        }
+        let orderGrew = snapshotOrder.count >= paginatedOrder.count
+        let needsRevisionBump =
+            forceRevision || paginationLayoutKey.isEmpty || layoutChanged
+            || !keptAllPrevious || !orderGrew
+        paginationLayoutKey = layoutKey
+        paginatedOrder = snapshotOrder
+        paginatedChapterKeys = result.keys
 
         var newList: [NovelPageRef] = []
         for index in snapshotOrder {
@@ -893,7 +1032,9 @@ final class NovelReaderViewModel: ObservableObject {
             }
         }
         pageList = newList
-        paginationRevision += 1
+        if needsRevisionBump {
+            paginationRevision += 1
+        }
 
         if let chapterLength = characterCounts[keepChapter],
             chapterLength > 0,
@@ -946,7 +1087,8 @@ final class NovelReaderViewModel: ObservableObject {
         if options.mode == .paged {
             await rebuildPagination(
                 keepChapter: index,
-                keepOffsetFraction: clamped
+                keepOffsetFraction: clamped,
+                forceRevision: true
             )
         }
         preload(index + 1)
@@ -970,14 +1112,22 @@ final class NovelReaderViewModel: ObservableObject {
         )
         lastSavedIndex = chapterIndex
         lastSavedPercent = percent
+        lastSaveAt = Date()
     }
 
+    /// 进度保存节流：滚动 tick 只更新内存里的 percent；已有一个待保存任务时直接
+    /// 复用（不 cancel/新建 Task），并保证两次真正落盘之间至少间隔 1 秒。
     private func saveProgressDebounced() {
-        saveTask?.cancel()
+        guard saveTask == nil else { return }
+        let elapsed = Date().timeIntervalSince(lastSaveAt)
+        let delay = max(0, Self.progressSaveInterval - elapsed)
         saveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            guard !Task.isCancelled else { return }
-            self?.saveProgress()
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.saveTask = nil
+            self.saveProgress()
         }
     }
 }

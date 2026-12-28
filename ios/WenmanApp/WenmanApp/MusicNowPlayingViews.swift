@@ -171,10 +171,12 @@ struct MusicDockProgressBar: View {
 
 struct MusicNowPlayingView: View {
     @ObservedObject var player: AudioPlayerController
+    /// dock 测量高度：只有本视图观察（底部滚动留白用），
+    /// dock 高度变化不会让 MusicSpaceView 整页重算。
+    @ObservedObject var dockMetrics: MusicDockMetrics
     let progress: AudioPlaybackProgress
     let artworkNamespace: Namespace.ID
     let artworkHeroID: String
-    let bottomInset: CGFloat
     let onClose: () -> Void
     @StateObject private var localStore = LocalAudioStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -187,15 +189,19 @@ struct MusicNowPlayingView: View {
         progress: AudioPlaybackProgress,
         artworkNamespace: Namespace.ID,
         artworkHeroID: String = MusicHeroID.nowPlayingArtwork,
-        bottomInset: CGFloat,
+        dockMetrics: MusicDockMetrics,
         onClose: @escaping () -> Void
     ) {
         self.player = player
+        self._dockMetrics = ObservedObject(wrappedValue: dockMetrics)
         self.progress = progress
         self.artworkNamespace = artworkNamespace
         self.artworkHeroID = artworkHeroID
-        self.bottomInset = bottomInset
         self.onClose = onClose
+    }
+
+    private var bottomInset: CGFloat {
+        dockMetrics.height
     }
 
     var body: some View {

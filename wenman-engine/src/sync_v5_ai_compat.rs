@@ -343,9 +343,15 @@ pub(crate) fn has_v5_ai(data_dir: &Path) -> Result<bool, String> {
 
 pub(crate) fn list(data_dir: &Path) -> Result<Value, String> {
     let conn = open_db(data_dir)?;
-    let tombstones = load_tombstones(&conn)?;
-    let projects = load_projects(&conn)?;
-    let chapters = load_chapters(&conn)?;
+    let revision = crate::sync_v5_read::ai_revision_token(&conn);
+    let cache_key = format!("{}|ai_sync_list", data_dir.display());
+    crate::sync_v5_read::cached_json(cache_key, &revision, || list_with_conn(&conn))
+}
+
+fn list_with_conn(conn: &Connection) -> Result<Value, String> {
+    let tombstones = load_tombstones(conn)?;
+    let projects = load_projects(conn)?;
+    let chapters = load_chapters(conn)?;
     let mut items = Vec::new();
     for project in &projects {
         if tombstones.contains(&format!("p-{}", project.id)) {
@@ -387,9 +393,21 @@ pub(crate) fn fetch(data_dir: &Path, message_id: i32) -> Result<String, String> 
         return Err(format!("不是 v5.1 AI 合成消息号：{message_id}"));
     };
     let conn = open_db(data_dir)?;
-    let tombstones = load_tombstones(&conn)?;
-    let projects = load_projects(&conn)?;
-    let chapters = load_chapters(&conn)?;
+    let revision = crate::sync_v5_read::ai_revision_token(&conn);
+    let cache_key = format!("{}|ai_sync_fetch|{}", data_dir.display(), message_id);
+    crate::sync_v5_read::cached_text(cache_key, &revision, || {
+        fetch_with_conn(&conn, kind, message_id)
+    })
+}
+
+fn fetch_with_conn(
+    conn: &Connection,
+    kind: MessageKind,
+    message_id: i32,
+) -> Result<String, String> {
+    let tombstones = load_tombstones(conn)?;
+    let projects = load_projects(conn)?;
+    let chapters = load_chapters(conn)?;
     for project in &projects {
         if tombstones.contains(&format!("p-{}", project.id)) {
             continue;

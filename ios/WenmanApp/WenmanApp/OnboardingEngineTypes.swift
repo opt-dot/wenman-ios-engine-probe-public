@@ -184,7 +184,7 @@ struct OnboardingAudioAlbum: Decodable, Identifiable {
     }
 }
 
-struct OnboardingAudioTrack: Decodable, Identifiable {
+struct OnboardingAudioTrack: Codable, Identifiable {
     let uid: String?
     let songKey: String?
     let sourcePreferred: Bool?
@@ -217,7 +217,7 @@ struct OnboardingAudioTrack: Decodable, Identifiable {
     var id: String { trackId }
 }
 
-struct OnboardingAudioAlbumDetail: Decodable {
+struct OnboardingAudioAlbumDetail: Codable {
     let albumId: String
     let title: String
     let contentKind: String

@@ -189,7 +189,7 @@ struct NovelRemoteChapterPayload: Decodable {
     }
 }
 
-struct NovelRemoteLoadedChapter: Equatable {
+struct NovelRemoteLoadedChapter: Codable, Equatable {
     let chapterId: String
     let no: Int
     let heading: String
@@ -509,6 +509,11 @@ enum NovelRemotePersistence {
         // 换文件名强制重新 list 一次；同时书架页每次出现和 v5 同步后都会刷新。
         rootDirectory.appendingPathComponent("shelf-list.v4.json")
     }
+
+    /// 与 shelf-list.v4.json 配套的 AI revision；一致时书架不再重新拉列表/重写磁盘。
+    static var shelfRevisionURL: URL {
+        rootDirectory.appendingPathComponent("shelf-revision.v4.txt")
+    }
 }
 
 /// 只读拉取的本地缓存：
@@ -548,6 +553,64 @@ actor NovelRemoteCache {
             try? manager.removeItem(at: messagesDirectory)
         }
         try? manager.createDirectory(at: messagesDirectory, withIntermediateDirectories: true)
+    }
+
+    /// 启动/切后台维护：不再整体清空，只按“超过 14 天或超过容量上限”做 LRU 淘汰。
+    /// key 为章节 id+hash 的正文缓存不在这里（由 NovelChapterCache 自己维护）。
+    func pruneMessageCache() {
+        let manager = FileManager.default
+        pruneDirectory(
+            messagesDirectory,
+            maxFiles: 400,
+            maxAge: 14 * 24 * 60 * 60,
+            manager: manager
+        )
+        pruneDirectory(
+            coversDirectory,
+            maxFiles: 400,
+            maxAge: 30 * 24 * 60 * 60,
+            manager: manager
+        )
+        while messageOrder.count > messageLimit {
+            let evicted = messageOrder.removeFirst()
+            memoryMessages.removeValue(forKey: evicted)
+        }
+        while coverOrder.count > coverLimit {
+            let evicted = coverOrder.removeFirst()
+            memoryCovers.removeValue(forKey: evicted)
+        }
+    }
+
+    private func pruneDirectory(
+        _ directory: URL,
+        maxFiles: Int,
+        maxAge: TimeInterval,
+        manager: FileManager
+    ) {
+        let keys: [URLResourceKey] = [.contentModificationDateKey, .isRegularFileKey]
+        guard let urls = try? manager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsHiddenFiles]
+        ) else { return }
+        let now = Date()
+        var files: [(url: URL, date: Date)] = []
+        for url in urls {
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                values.isRegularFile == true
+            else { continue }
+            let date = values.contentModificationDate ?? now
+            if now.timeIntervalSince(date) > maxAge {
+                try? manager.removeItem(at: url)
+                continue
+            }
+            files.append((url, date))
+        }
+        guard files.count > maxFiles else { return }
+        files.sort { $0.date < $1.date }
+        for file in files.prefix(files.count - maxFiles) {
+            try? manager.removeItem(at: file.url)
+        }
     }
 
     func messageText(messageId: Int, forceRefresh: Bool = false) async -> Result<String, TelegramEngineError> {
@@ -688,7 +751,14 @@ final class NovelRemoteShelfModel: ObservableObject {
     @Published private(set) var errorText: String?
     @Published private(set) var hasLoaded = false
 
+    /// 上次成功刷新时的 AI 域 revision。
+    private var aiRevision: String = ""
+    private var isRefreshing = false
+
     init() {
+        aiRevision =
+            (try? String(contentsOf: NovelRemotePersistence.shelfRevisionURL, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard let data = try? Data(contentsOf: NovelRemotePersistence.shelfListURL),
             let cached = try? JSONDecoder().decode([NovelRemoteSyncItem].self, from: data)
         else { return }
@@ -696,17 +766,28 @@ final class NovelRemoteShelfModel: ObservableObject {
         hasLoaded = true
     }
 
-    /// 书架出现时总是刷新一次：先用磁盘缓存立即显示，但旧缓存可能
-    /// 停在升级前或 v5 同步中间态，不能阻止再向当前 v5 数据源要一次列表。
+    /// 书架出现时：磁盘缓存由 init 立即显示，这里只向引擎校验 AI revision；
+    /// revision 没变就不请求 `ai_sync_list`，也不重写 shelf-list 文件。
     func loadIfNeeded() async {
-        await refresh()
+        await refreshIfNeeded(force: false)
     }
 
     /// 下拉刷新、重试时向频道要一次最新列表。
     func refresh() async {
-        guard !isLoading else { return }
-        isLoading = true
+        await refreshIfNeeded(force: true)
+    }
+
+    private func refreshIfNeeded(force: Bool) async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
         errorText = nil
+        let live = await V5RevisionStore.shared.validateAiRevision()
+        if !force, let live, !aiRevision.isEmpty, live == aiRevision, hasLoaded {
+            return
+        }
+        isLoading = true
+        defer { isLoading = false }
         let result = await TelegramEngineClient.call(
             ["action": "ai_sync_list"],
             as: [NovelRemoteSyncItem].self
@@ -715,13 +796,31 @@ final class NovelRemoteShelfModel: ObservableObject {
         case .success(let items):
             projects = NovelRemoteProjectBuilder.build(from: items)
             if let data = try? JSONEncoder().encode(items) {
-                try? data.write(to: NovelRemotePersistence.shelfListURL, options: .atomic)
+                let existing = try? Data(contentsOf: NovelRemotePersistence.shelfListURL)
+                if existing != data {
+                    try? data.write(to: NovelRemotePersistence.shelfListURL, options: .atomic)
+                }
+            }
+            if let live {
+                aiRevision = live
+                try? live.write(
+                    to: NovelRemotePersistence.shelfRevisionURL,
+                    atomically: true,
+                    encoding: .utf8
+                )
+            } else {
+                // 引擎 revision 校验失败但列表请求成功：清空本地 revision，下次重新校验。
+                aiRevision = ""
+                try? "".write(
+                    to: NovelRemotePersistence.shelfRevisionURL,
+                    atomically: true,
+                    encoding: .utf8
+                )
             }
             errorText = nil
         case .failure(let error):
             errorText = NovelRemoteErrorText.friendly(error.message)
         }
-        isLoading = false
         hasLoaded = true
     }
 }
@@ -789,7 +888,7 @@ struct NovelShelfView: View {
             await model.loadIfNeeded()
         }
         .onReceive(NotificationCenter.default.publisher(for: .v5LocalAiChanged)) { _ in
-            Task { await model.refresh() }
+            Task { await model.loadIfNeeded() }
         }
         .fullScreenCover(item: $selectedProject) { project in
             NovelRemoteProjectDetailView(project: project)
@@ -1462,8 +1561,40 @@ struct NovelRemoteProjectDetailView: View {
         isLoadingManifest = true
         manifestError = nil
         localProgress = NovelRemoteProgressStore.load(projectId: project.id)
+        let projectId = project.id
+        let updatedAt = project.manifest.updatedAt
+        let messageId = project.manifest.messageId
+        if !forceRefresh,
+            let cached = NovelManifestCache.shared.entry(
+                projectId: projectId,
+                updatedAt: updatedAt,
+                messageId: messageId
+            )
+        {
+            // SWR：先立即显示缓存目录，再向引擎校验 AI revision；没变就直接返回。
+            manifest = cached.manifest
+            chapters = cached.chapters
+            let live = await V5RevisionStore.shared.validateAiRevision()
+            guard !Task.isCancelled else { return }
+            if let live {
+                if live == cached.revision {
+                    isLoadingManifest = false
+                    return
+                }
+                NovelManifestCache.shared.touchRevision(
+                    projectId: projectId,
+                    updatedAt: updatedAt,
+                    messageId: messageId,
+                    revision: live
+                )
+            } else {
+                // 校验失败时保留已显示的缓存，不因为一次引擎抖动把目录换成错误页。
+                isLoadingManifest = false
+                return
+            }
+        }
         let result = await NovelRemoteCache.shared.messageText(
-            messageId: project.manifest.messageId,
+            messageId: messageId,
             forceRefresh: forceRefresh
         )
         guard !Task.isCancelled else { return }
@@ -1474,8 +1605,18 @@ struct NovelRemoteProjectDetailView: View {
                 isLoadingManifest = false
                 return
             }
+            let parsedChapters = NovelRemoteManifestParser.chapters(from: parsed)
             manifest = parsed
-            chapters = NovelRemoteManifestParser.chapters(from: parsed)
+            chapters = parsedChapters
+            NovelManifestCache.shared.store(
+                projectId: projectId,
+                updatedAt: updatedAt,
+                messageId: messageId,
+                revision: V5RevisionStore.shared.ai,
+                text: text,
+                manifest: parsed,
+                chapters: parsedChapters
+            )
             isLoadingManifest = false
         case .failure(let error):
             manifestError = NovelRemoteErrorText.friendly(error.message)
@@ -1587,6 +1728,7 @@ struct NovelRemoteReaderView: View {
                 if mode == .vertical {
                     NovelVerticalReaderContent(
                         model: model,
+                        status: model.status,
                         options: options,
                         viewportWidth: geo.size.width,
                         viewportHeight: geo.size.height,
@@ -1601,15 +1743,15 @@ struct NovelRemoteReaderView: View {
                     )
                 }
 
-                if model.loaded[model.chapterIndex] == nil {
-                    if let error = model.errors[model.chapterIndex] {
-                        firstLoadErrorView(error)
-                    } else {
-                        firstLoadingView
-                    }
-                } else if mode == .paged, model.pageList.isEmpty {
-                    firstLoadingView
-                }
+                // 首屏 loading/error 只由这个小子视图观察 status 与 model 并决定是否显示，
+                // loading/errors 的发布不会带动整个阅读器 body 重算。
+                NovelReaderLoadStateOverlay(
+                    model: model,
+                    status: model.status,
+                    mode: mode,
+                    loading: { firstLoadingView },
+                    failure: { error in firstLoadErrorView(error) }
+                )
 
                 VStack(spacing: 0) {
                     if showToolbar {
@@ -1835,6 +1977,10 @@ struct NovelRemoteReaderView: View {
 
 // MARK: - 上下滚动连续章节
 
+private enum NovelReaderScrollSpace {
+    static let name = "wenmanNovelReaderScroll"
+}
+
 private struct NovelChapterFrameKey: PreferenceKey {
     static var defaultValue: [Int: CGRect] = [:]
 
@@ -1850,15 +1996,50 @@ private final class NovelChapterFrameStore {
     var lastOrderFirst: Int?
 }
 
+/// 首屏加载/错误 overlay：单独观察 `status`，loading/errors 变化只重算这个小子视图，
+/// 不会让整个阅读器（正文 + 工具栏 + 翻页容器）重新计算 body。
+private struct NovelReaderLoadStateOverlay<Loading: View, Failure: View>: View {
+    @ObservedObject var model: NovelReaderViewModel
+    @ObservedObject var status: NovelReaderStatusRelay
+    let mode: NovelReaderMode
+    let loading: () -> Loading
+    let failure: (String) -> Failure
+
+    init(
+        model: NovelReaderViewModel,
+        status: NovelReaderStatusRelay,
+        mode: NovelReaderMode,
+        @ViewBuilder loading: @escaping () -> Loading,
+        @ViewBuilder failure: @escaping (String) -> Failure
+    ) {
+        self.model = model
+        self.status = status
+        self.mode = mode
+        self.loading = loading
+        self.failure = failure
+    }
+
+    var body: some View {
+        if model.loaded[model.chapterIndex] == nil {
+            if let error = status.errors[model.chapterIndex] {
+                failure(error)
+            } else {
+                loading()
+            }
+        } else if mode == .paged, model.pageList.isEmpty {
+            loading()
+        }
+    }
+}
+
 private struct NovelVerticalReaderContent: View {
     @ObservedObject var model: NovelReaderViewModel
+    let status: NovelReaderStatusRelay
     let options: NovelReaderOptions
     let viewportWidth: CGFloat
     let viewportHeight: CGFloat
     let onToggleToolbar: () -> Void
     @State private var frameStore = NovelChapterFrameStore()
-
-    private static let scrollSpaceName = "wenmanNovelReaderScroll"
 
     private var typography: NovelReaderTypography.Options {
         NovelReaderTypography.options(
@@ -1874,18 +2055,27 @@ private struct NovelVerticalReaderContent: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     if let first = model.order.first, first > 0 {
-                        previousChapterStatus(first: first)
+                        NovelPreviousChapterStatusView(
+                            model: model,
+                            status: status,
+                            first: first
+                        )
                     }
                     ForEach(model.order, id: \.self) { index in
-                        chapterSection(index)
+                        NovelVerticalChapterSection(
+                            model: model,
+                            status: status,
+                            index: index,
+                            options: options
+                        )
                     }
-                    chapterTailView
+                    NovelChapterTailView(model: model, status: status)
                 }
                 .padding(.horizontal, 22)
                 .padding(.top, 82)
                 .padding(.bottom, 124)
             }
-            .coordinateSpace(name: Self.scrollSpaceName)
+            .coordinateSpace(name: NovelReaderScrollSpace.name)
             .onPreferenceChange(NovelChapterFrameKey.self) { frames in
                 frameStore.frames = frames
                 reportPosition()
@@ -1918,42 +2108,6 @@ private struct NovelVerticalReaderContent: View {
         }
     }
 
-    @ViewBuilder
-    private func previousChapterStatus(first: Int) -> some View {
-        let previous = first - 1
-        if let error = model.errors[previous], model.loaded[previous] == nil {
-            VStack(spacing: 10) {
-                Text("上一章加载失败：\(error)")
-                    .font(.caption)
-                    .foregroundStyle(Color.white.opacity(0.8))
-                    .multilineTextAlignment(.center)
-                Button {
-                    Task { _ = await model.retryChapter(previous) }
-                } label: {
-                    Text("重试接续上一章")
-                        .font(.footnote.bold())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 22)
-                        .frame(height: 38)
-                        .background(WenmanPalette.green.opacity(0.72), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
-        } else if model.loaded[previous] == nil {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .tint(.white)
-                Text("正在向上接续第 \(model.chapters[previous].no) 章…")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 24)
-        }
-    }
-
     private func handleOrderChange(_ newOrder: [Int], proxy: ScrollViewProxy) {
         let oldFirst = frameStore.lastOrderFirst
         let newFirst = newOrder.first
@@ -1966,145 +2120,6 @@ private struct NovelVerticalReaderContent: View {
         // 重新对齐到视口顶部，阅读位置不跳。
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
             proxy.scrollTo("chapter-\(oldFirst)", anchor: .top)
-        }
-    }
-
-    @ViewBuilder
-    private func chapterSection(_ index: Int) -> some View {
-        if let chapter = model.loaded[index] {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(launchProjectTitle)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(WenmanPalette.green)
-                        .lineLimit(1)
-                    Text(
-                        NovelReaderTypography.swiftUI(
-                            chapter.heading,
-                            options: typography,
-                            bold: true,
-                            sizeDelta: 8
-                        )
-                    )
-                    .foregroundStyle(.white)
-                    .lineSpacing(4)
-                    .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.bottom, 24)
-
-                if chapter.paragraphs.isEmpty {
-                    Text("这一章还没有正文。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .padding(.vertical, 24)
-                } else {
-                    ForEach(chapter.paragraphs.indices, id: \.self) { paragraphIndex in
-                        Text(
-                            NovelReaderTypography.swiftUI(
-                                chapter.paragraphs[paragraphIndex],
-                                options: typography
-                            )
-                        )
-                        .foregroundStyle(Color.white.opacity(0.9))
-                        .lineSpacing(CGFloat(options.lineSpacing))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.bottom, CGFloat(options.lineSpacing) + 10)
-                        .id("p-\(index)-\(paragraphIndex)")
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .id("chapter-\(index)")
-            .background(
-                GeometryReader { geometry in
-                    Color.clear.preference(
-                        key: NovelChapterFrameKey.self,
-                        value: [
-                            index: geometry.frame(in: .named(Self.scrollSpaceName))
-                        ]
-                    )
-                }
-            )
-        } else if let error = model.errors[index] {
-            VStack(spacing: 12) {
-                Text(error)
-                    .font(.subheadline)
-                    .foregroundStyle(Color.white.opacity(0.9))
-                    .multilineTextAlignment(.center)
-                Button {
-                    Task { _ = await model.retryChapter(index) }
-                } label: {
-                    Text("重试")
-                        .font(.subheadline.bold())
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 26)
-                        .frame(height: 40)
-                        .background(WenmanPalette.green.opacity(0.75), in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 48)
-        } else {
-            VStack(spacing: 10) {
-                ProgressView()
-                    .tint(.white)
-                Text("正在加载第 \(model.chapters[index].no) 章…")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 48)
-        }
-    }
-
-    private var launchProjectTitle: String {
-        model.launch.projectTitle
-    }
-
-    @ViewBuilder
-    private var chapterTailView: some View {
-        if let last = model.order.last, last < model.chapters.count - 1 {
-            let next = last + 1
-            if let error = model.errors[next], model.loaded[next] == nil {
-                VStack(spacing: 12) {
-                    Text("下一章加载失败：\(error)")
-                        .font(.caption)
-                        .foregroundStyle(Color.white.opacity(0.8))
-                        .multilineTextAlignment(.center)
-                    Button {
-                        Task { _ = await model.retryChapter(next) }
-                    } label: {
-                        Text("重试接续下一章")
-                            .font(.footnote.bold())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 22)
-                            .frame(height: 38)
-                            .background(WenmanPalette.green.opacity(0.72), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 34)
-            } else if model.loaded[next] == nil {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .tint(.white)
-                    Text("正在接续第 \(model.chapters[next].no) 章…")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 36)
-            }
-        } else if let last = model.order.last, last == model.chapters.count - 1 {
-            Text("已经是最后一章了。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 36)
         }
     }
 
@@ -2156,6 +2171,220 @@ private struct NovelVerticalReaderContent: View {
             value = Double(min(max((anchor - frame.minY) / denominator, 0), 1))
         }
         model.verticalPositionDidChange(index: visible, percent: value)
+    }
+}
+
+/// 单章正文。只观察 ViewModel（loaded/滚动相关发布）；loading/errors 发布由
+/// `NovelChapterPlaceholderView` / 页脚小视图各自观察，不触达这里。
+private struct NovelVerticalChapterSection: View {
+    @ObservedObject var model: NovelReaderViewModel
+    let status: NovelReaderStatusRelay
+    let index: Int
+    let options: NovelReaderOptions
+
+    var body: some View {
+        if let chapter = model.loaded[index] {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(model.launch.projectTitle)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(WenmanPalette.green)
+                        .lineLimit(1)
+                    Text(
+                        model.verticalParagraph(
+                            chapterIndex: index,
+                            paragraphIndex: -1,
+                            text: chapter.heading,
+                            options: options,
+                            bold: true,
+                            sizeDelta: 8
+                        )
+                    )
+                    .foregroundStyle(.white)
+                    .lineSpacing(4)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 24)
+
+                if chapter.paragraphs.isEmpty {
+                    Text("这一章还没有正文。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(.vertical, 24)
+                } else {
+                    ForEach(chapter.paragraphs.indices, id: \.self) { paragraphIndex in
+                        Text(
+                            model.verticalParagraph(
+                                chapterIndex: index,
+                                paragraphIndex: paragraphIndex,
+                                text: chapter.paragraphs[paragraphIndex],
+                                options: options
+                            )
+                        )
+                        .foregroundStyle(Color.white.opacity(0.9))
+                        .lineSpacing(CGFloat(options.lineSpacing))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, CGFloat(options.lineSpacing) + 10)
+                        .id("p-\(index)-\(paragraphIndex)")
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .id("chapter-\(index)")
+            .background(
+                GeometryReader { geometry in
+                    Color.clear.preference(
+                        key: NovelChapterFrameKey.self,
+                        value: [
+                            index: geometry.frame(in: .named(NovelReaderScrollSpace.name))
+                        ]
+                    )
+                }
+            )
+        } else {
+            NovelChapterPlaceholderView(
+                status: status,
+                index: index,
+                chapterNo: model.chapters.indices.contains(index)
+                    ? model.chapters[index].no
+                    : index + 1,
+                retry: { Task { _ = await model.retryChapter(index) } }
+            )
+        }
+    }
+}
+
+private struct NovelChapterPlaceholderView: View {
+    @ObservedObject var status: NovelReaderStatusRelay
+    let index: Int
+    let chapterNo: Int
+    let retry: () -> Void
+
+    var body: some View {
+        if let error = status.errors[index] {
+            VStack(spacing: 12) {
+                Text(error)
+                    .font(.subheadline)
+                    .foregroundStyle(Color.white.opacity(0.9))
+                    .multilineTextAlignment(.center)
+                Button {
+                    retry()
+                } label: {
+                    Text("重试")
+                        .font(.subheadline.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 26)
+                        .frame(height: 40)
+                        .background(WenmanPalette.green.opacity(0.75), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 48)
+        } else {
+            VStack(spacing: 10) {
+                ProgressView()
+                    .tint(.white)
+                Text("正在加载第 \(chapterNo) 章…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 48)
+        }
+    }
+}
+
+/// 顶部“正在向上接续上一章”页脚状态：观察 status 与 model，独立重算。
+private struct NovelPreviousChapterStatusView: View {
+    @ObservedObject var model: NovelReaderViewModel
+    @ObservedObject var status: NovelReaderStatusRelay
+    let first: Int
+
+    var body: some View {
+        let previous = first - 1
+        if let error = status.errors[previous], model.loaded[previous] == nil {
+            VStack(spacing: 10) {
+                Text("上一章加载失败：\(error)")
+                    .font(.caption)
+                    .foregroundStyle(Color.white.opacity(0.8))
+                    .multilineTextAlignment(.center)
+                Button {
+                    Task { _ = await model.retryChapter(previous) }
+                } label: {
+                    Text("重试接续上一章")
+                        .font(.footnote.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22)
+                        .frame(height: 38)
+                        .background(WenmanPalette.green.opacity(0.72), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        } else if model.loaded[previous] == nil {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .tint(.white)
+                Text("正在向上接续第 \(model.chapters[previous].no) 章…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        }
+    }
+}
+
+/// 底部“正在接续下一章”页脚状态：观察 status 与 model，独立重算。
+private struct NovelChapterTailView: View {
+    @ObservedObject var model: NovelReaderViewModel
+    @ObservedObject var status: NovelReaderStatusRelay
+
+    var body: some View {
+        if let last = model.order.last, last < model.chapters.count - 1 {
+            let next = last + 1
+            if let error = status.errors[next], model.loaded[next] == nil {
+                VStack(spacing: 12) {
+                    Text("下一章加载失败：\(error)")
+                        .font(.caption)
+                        .foregroundStyle(Color.white.opacity(0.8))
+                        .multilineTextAlignment(.center)
+                    Button {
+                        Task { _ = await model.retryChapter(next) }
+                    } label: {
+                        Text("重试接续下一章")
+                            .font(.footnote.bold())
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 22)
+                            .frame(height: 38)
+                            .background(WenmanPalette.green.opacity(0.72), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 34)
+            } else if model.loaded[next] == nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                    Text("正在接续第 \(model.chapters[next].no) 章…")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+            }
+        } else if let last = model.order.last, last == model.chapters.count - 1 {
+            Text("已经是最后一章了。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 36)
+        }
     }
 }
 

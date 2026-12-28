@@ -10,50 +10,180 @@ enum MusicArtworkPriority {
     case low
 }
 
+/// 封面来源目录：本地封面路径 → (size, mtime, baseKey, sourceID) 的内存缓存。
+/// `MusicArtworkView.makeImageKey`、`cachedImage`、`load`、`prefetch` 都走这里，
+/// 同一个文件只 stat 一次；删除/换封面时通过 `invalidate` 主动失效。
+final class ArtworkSourceCatalog {
+    struct Entry {
+        let size: Int64
+        let mtime: Int64
+        let baseKey: String
+    }
+
+    static let shared = ArtworkSourceCatalog()
+
+    private let lock = NSLock()
+    private var entries: [String: Entry] = [:]
+    private var sourceMemo: [String: String] = [:]
+
+    private init() {}
+
+    /// 本地封面文件条目；首次访问时 stat 一次，之后命中内存。
+    func entry(for url: URL) -> Entry {
+        let path = url.path
+        lock.lock()
+        if let hit = entries[path] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+        let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+        let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = Int64((attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+        let entry = Entry(size: size, mtime: mtime, baseKey: "file:\(path):\(size):\(mtime)")
+        lock.lock()
+        if entries.count > 4096 {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[path] = entry
+        lock.unlock()
+        return entry
+    }
+
+    /// 文件被删除/替换/换封面时主动失效。
+    func invalidate(url: URL) {
+        lock.lock()
+        entries.removeValue(forKey: url.path)
+        lock.unlock()
+    }
+
+    func invalidateAll() {
+        lock.lock()
+        entries.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    /// 轻量 key（coverThumb 走内容摘要片段，本地文件走目录条目，不重复 stat）。
+    func baseKey(coverThumb: String?, localURL: URL?) -> String? {
+        if let coverThumb, !coverThumb.isEmpty {
+            return "data:\(coverThumb.count):\(coverThumb.prefix(64)):\(coverThumb.suffix(48))"
+        }
+        if let localURL {
+            return entry(for: localURL).baseKey
+        }
+        return nil
+    }
+
+    private func sourceID(forInput input: String) -> String {
+        lock.lock()
+        if let memo = sourceMemo[input] {
+            lock.unlock()
+            return memo
+        }
+        lock.unlock()
+        let digest = SHA256.hash(data: Data(input.utf8))
+        let value = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        lock.lock()
+        if sourceMemo.count > 4096 {
+            sourceMemo.removeAll(keepingCapacity: true)
+        }
+        sourceMemo[input] = value
+        lock.unlock()
+        return value
+    }
+
+    /// 内容 hash：coverThumb 按完整字符串，本地文件按路径 + 大小 + 修改时间。
+    /// 封面被替换时（哪怕文件路径不变）hash 也会变化，旧变体自然失效。
+    func sourceIdentity(coverThumb: String?, localURL: URL?) -> String? {
+        let input: String
+        if let coverThumb, !coverThumb.isEmpty {
+            input = "data:" + coverThumb
+        } else if let localURL {
+            input = entry(for: localURL).baseKey
+        } else {
+            return nil
+        }
+        return sourceID(forInput: input)
+    }
+}
+
 /// 音乐封面统一缓存层。
 ///
-/// 旧实现只有内存 NSCache + 串行解码，曲库快速滚动时 512 变体会把 96MB 内存
-/// 缓存反复挤爆，回到前面又要重新解码 base64 / 大图。这里把封面处理拆成三层：
-/// 1. 内存图（NSCache，按显示尺寸 bucket 存解码后的 UIImage）；
-/// 2. 持久化磁盘变体（128 / 256 / 384 / 512 / 1024，按封面内容 hash 分目录）；
-/// 3. 原始封面（coverThumb base64 或本地原图），只在变体不存在时解码一次。
-/// 同一个 key 的并发请求会合并成一个 Task；当前播放页/目标封面走高优先级队列，
-/// 曲库缩略图走低优先级队列，互不阻塞。
+/// 三层缓存：
+/// 1. 解码图：按尺寸档位分 NSCache（128/256/384/512/1024 各自预算，互不挤出）；
+/// 2. 编码 JPEG Data 内存缓存（避免解码图被逐出后重复读盘）；
+/// 3. 持久化磁盘变体（128 / 256 / 384 / 512 / 1024 + backdrop，按封面内容 hash 分目录）。
+/// 同一 (来源, 档位) 的并发请求合并成一个 Task，backfill 与 UI 加载共享 in-flight。
+/// 解码队列有并发上限：high(.userInitiated)×2、normal(.utility)×2、low(.background)×1。
 final class MusicArtworkLoader {
     static let shared = MusicArtworkLoader()
 
-    /// 预生成的尺寸档位。请求 300px 会落到 384px 档位，避免为每个显示尺寸
-    /// 各存一份几乎一样的文件。
+    /// 预生成的尺寸档位。请求 300px 会落到 384px 档位。
     static let variantPixels: [Int] = [128, 256, 384, 512, 1024]
 
-    private let cache = NSCache<NSString, UIImage>()
+    private let catalog = ArtworkSourceCatalog.shared
+    private let bucketCaches: [Int: NSCache<NSString, UIImage>]
+    private let fallbackCache = NSCache<NSString, UIImage>()
+    private let dataCache = NSCache<NSString, NSData>()
     private let backdropCache = NSCache<NSString, UIImage>()
-    private let highQueue = DispatchQueue(
-        label: "com.wenman.music.artwork.high",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    private let lowQueue = DispatchQueue(
-        label: "com.wenman.music.artwork.low",
-        qos: .utility,
-        attributes: .concurrent
-    )
+    private let highQueues: [DispatchQueue]
+    private let normalQueues: [DispatchQueue]
+    private let lowQueue: DispatchQueue
     private let stateLock = NSLock()
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
-    private var sourceIDMemo: [String: String] = [:]
+    private var inFlight: [String: (token: UUID, task: Task<UIImage?, Never>)] = [:]
+    private var highQueueCursor = 0
+    private var normalQueueCursor = 0
     private var backfilledSources = Set<String>()
     private var didPruneDisk = false
+    private var prefetchGeneration = 0
     private let ciContext = CIContext()
     private let diskBudgetBytes: Int64 = 320 * 1024 * 1024
     private let diskMaxAge: TimeInterval = 60 * 24 * 60 * 60
 
     private init() {
-        cache.countLimit = 600
-        // 曲库 231 首 × 384px RGBA ≈ 136MB，这里给 144MB，让常用曲库能整库留在
-        // 内存里；极端情况下才逐出，逐出后磁盘变体也能立刻补上。
-        cache.totalCostLimit = 144 * 1024 * 1024
+        // 按尺寸档位分内存预算（MB）：384 网格图 120、256 列表/队列 44、512 24、
+        // 1024 播放页大图 16、128 6；避免 1024/256 把已解码的 384 网格图挤掉。
+        let budgets: [Int: Int] = [
+            128: 6,
+            256: 44,
+            384: 120,
+            512: 24,
+            1024: 16,
+        ]
+        var caches: [Int: NSCache<NSString, UIImage>] = [:]
+        for pixel in Self.variantPixels {
+            let cache = NSCache<NSString, UIImage>()
+            cache.totalCostLimit = (budgets[pixel] ?? 16) * 1024 * 1024
+            caches[pixel] = cache
+        }
+        bucketCaches = caches
+        dataCache.countLimit = 900
+        dataCache.totalCostLimit = 32 * 1024 * 1024
         backdropCache.countLimit = 12
         backdropCache.totalCostLimit = 12 * 1024 * 1024
+        highQueues = (0..<2).map {
+            DispatchQueue(label: "com.wenman.music.artwork.high.\($0)", qos: .userInitiated)
+        }
+        normalQueues = (0..<2).map {
+            DispatchQueue(label: "com.wenman.music.artwork.normal.\($0)", qos: .utility)
+        }
+        lowQueue = DispatchQueue(label: "com.wenman.music.artwork.low", qos: .background)
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleMemoryWarning()
+        }
+    }
+
+    private func handleMemoryWarning() {
+        for cache in bucketCaches.values {
+            cache.removeAllObjects()
+        }
+        dataCache.removeAllObjects()
+        backdropCache.removeAllObjects()
+        cancelPendingPrefetches()
     }
 
     // MARK: - 路径与 key
@@ -76,49 +206,8 @@ final class MusicArtworkLoader {
         return variantPixels.first(where: { $0 >= requested }) ?? (variantPixels.last ?? 1024)
     }
 
-    private func hashed(_ value: String) -> String {
-        let digest = SHA256.hash(data: Data(value.utf8))
-        return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
-    }
-
-    /// 供内存缓存 / 并发去重使用的轻量 key，不读取封面内容本身。
-    private func displayBaseKey(coverThumb: String?, localURL: URL?) -> String? {
-        if let coverThumb, !coverThumb.isEmpty {
-            return "data:\(coverThumb.count):\(coverThumb.prefix(64)):\(coverThumb.suffix(48))"
-        }
-        if let localURL {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: localURL.path)
-            let size = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            return "file:\(localURL.path):\(size):\(Int64(mtime))"
-        }
-        return nil
-    }
-
-    /// 内容 hash：coverThumb 按完整字符串，本地文件按路径 + 大小 + 修改时间。
-    /// 封面被替换时（哪怕文件路径不变）hash 也会变化，旧变体自然失效。
-    private func sourceIdentity(coverThumb: String?, localURL: URL?) -> String? {
-        let input: String
-        if let coverThumb, !coverThumb.isEmpty {
-            input = "data:" + coverThumb
-        } else if let localURL {
-            guard let base = displayBaseKey(coverThumb: nil, localURL: localURL) else { return nil }
-            input = base
-        } else {
-            return nil
-        }
-        stateLock.lock()
-        if let memo = sourceIDMemo[input] {
-            stateLock.unlock()
-            return memo
-        }
-        stateLock.unlock()
-        let value = hashed(input)
-        stateLock.lock()
-        if sourceIDMemo.count > 4096 { sourceIDMemo.removeAll(keepingCapacity: true) }
-        sourceIDMemo[input] = value
-        stateLock.unlock()
-        return value
+    private func cache(for bucket: Int) -> NSCache<NSString, UIImage> {
+        bucketCaches[bucket] ?? fallbackCache
     }
 
     private func variantDirectory(sourceID: String) -> URL {
@@ -149,10 +238,11 @@ final class MusicArtworkLoader {
         localURL: URL?,
         maxPixel: Int = 512
     ) -> UIImage? {
-        guard let base = displayBaseKey(coverThumb: coverThumb, localURL: localURL) else {
+        guard let base = catalog.baseKey(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
-        return cache.object(forKey: cacheKey(base: base, bucket: Self.bucket(for: maxPixel)))
+        let bucket = Self.bucket(for: maxPixel)
+        return cache(for: bucket).object(forKey: cacheKey(base: base, bucket: bucket))
     }
 
     func load(
@@ -161,45 +251,70 @@ final class MusicArtworkLoader {
         maxPixel: Int = 512,
         priority: MusicArtworkPriority = .normal
     ) async -> UIImage? {
-        guard let base = displayBaseKey(coverThumb: coverThumb, localURL: localURL) else {
+        guard let base = catalog.baseKey(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
         let bucket = Self.bucket(for: maxPixel)
         let key = cacheKey(base: base, bucket: bucket)
-        if let cached = cache.object(forKey: key) {
+        if let cached = cache(for: bucket).object(forKey: key) {
             return cached
         }
-
-        stateLock.lock()
-        if let existing = inFlight[key as String] {
-            stateLock.unlock()
-            return await existing.value
+        let task = sharedLoadTask(
+            coverThumb: coverThumb,
+            localURL: localURL,
+            base: base,
+            bucket: bucket,
+            priority: priority
+        )
+        let image = await task.value
+        if let image {
+            cache(for: bucket).setObject(image, forKey: key, cost: cacheCost(of: image))
         }
+        return image
+    }
+
+    /// 同一个 (base, bucket) 只保留一个 in-flight Task：UI load 与 backfill 共用。
+    /// 清理时校验 token，避免旧任务的清理误删新注册的任务。
+    private func sharedLoadTask(
+        coverThumb: String?,
+        localURL: URL?,
+        base: String,
+        bucket: Int,
+        priority: MusicArtworkPriority
+    ) -> Task<UIImage?, Never> {
+        let key = cacheKey(base: base, bucket: bucket) as String
+        stateLock.lock()
+        if let existing = inFlight[key] {
+            stateLock.unlock()
+            return existing.task
+        }
+        let token = UUID()
         let task = Task<UIImage?, Never>(priority: priority.taskPriority) { [weak self] in
             guard let self else { return nil }
-            let image = await self.performLoad(
+            return await self.performLoad(
                 coverThumb: coverThumb,
                 localURL: localURL,
                 base: base,
                 bucket: bucket,
                 priority: priority
             )
-            if let image {
-                self.cache.setObject(image, forKey: key, cost: self.cacheCost(of: image))
-            }
-            return image
         }
-        inFlight[key as String] = task
+        inFlight[key] = (token, task)
         stateLock.unlock()
-
-        let image = await task.value
-        stateLock.lock()
-        inFlight.removeValue(forKey: key as String)
-        stateLock.unlock()
-        return image
+        Task.detached(priority: .utility) { [weak self] in
+            _ = await task.value
+            guard let self else { return }
+            self.stateLock.lock()
+            if self.inFlight[key]?.token == token {
+                self.inFlight.removeValue(forKey: key)
+            }
+            self.stateLock.unlock()
+        }
+        return task
     }
 
-    /// 仅做后台预热，不关心返回值；同一 key 的并发请求由 load 合并。
+    /// 仅做后台预热，不关心返回值；同一 key 的并发请求由 in-flight 合并。
+    /// 预取任务在开始前检查 `prefetchGeneration`，内存告警或页面切换时可整体取消。
     func prefetch(
         coverThumb: String?,
         localURL: URL?,
@@ -209,8 +324,25 @@ final class MusicArtworkLoader {
         if cachedImage(coverThumb: coverThumb, localURL: localURL, maxPixel: maxPixel) != nil {
             return
         }
+        guard let base = catalog.baseKey(coverThumb: coverThumb, localURL: localURL) else {
+            return
+        }
+        let bucket = Self.bucket(for: maxPixel)
+        let key = cacheKey(base: base, bucket: bucket) as String
+        stateLock.lock()
+        if inFlight[key] != nil {
+            stateLock.unlock()
+            return
+        }
+        let generation = prefetchGeneration
+        stateLock.unlock()
         Task(priority: priority.taskPriority) { [weak self] in
-            _ = await self?.load(
+            guard let self else { return }
+            self.stateLock.lock()
+            let stillValid = self.prefetchGeneration == generation
+            self.stateLock.unlock()
+            guard stillValid, !Task.isCancelled else { return }
+            _ = await self.load(
                 coverThumb: coverThumb,
                 localURL: localURL,
                 maxPixel: maxPixel,
@@ -219,8 +351,15 @@ final class MusicArtworkLoader {
         }
     }
 
+    /// 使尚未开始的预取任务失效（不打断正在进行的 UI 加载）。
+    func cancelPendingPrefetches() {
+        stateLock.lock()
+        prefetchGeneration += 1
+        stateLock.unlock()
+    }
+
     func cachedBackdrop(coverThumb: String?, localURL: URL?) -> UIImage? {
-        guard let base = displayBaseKey(coverThumb: coverThumb, localURL: localURL) else {
+        guard let base = catalog.baseKey(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
         return backdropCache.object(forKey: backdropKey(base: base))
@@ -231,7 +370,7 @@ final class MusicArtworkLoader {
         localURL: URL?,
         priority: MusicArtworkPriority = .normal
     ) async -> UIImage? {
-        guard let base = displayBaseKey(coverThumb: coverThumb, localURL: localURL) else {
+        guard let base = catalog.baseKey(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
         let key = backdropKey(base: base)
@@ -242,26 +381,28 @@ final class MusicArtworkLoader {
         stateLock.lock()
         if let existing = inFlight[lockKey] {
             stateLock.unlock()
-            return await existing.value
+            return await existing.task.value
         }
+        let token = UUID()
         let task = Task<UIImage?, Never>(priority: priority.taskPriority) { [weak self] in
             guard let self else { return nil }
-            let image = await self.performLoadBackdrop(
+            return await self.performLoadBackdrop(
                 coverThumb: coverThumb,
                 localURL: localURL,
                 base: base,
                 priority: priority
             )
-            if let image {
-                self.backdropCache.setObject(image, forKey: key, cost: self.cacheCost(of: image))
-            }
-            return image
         }
-        inFlight[lockKey] = task
+        inFlight[lockKey] = (token, task)
         stateLock.unlock()
         let image = await task.value
+        if let image {
+            backdropCache.setObject(image, forKey: key, cost: cacheCost(of: image))
+        }
         stateLock.lock()
-        inFlight.removeValue(forKey: lockKey)
+        if inFlight[lockKey]?.token == token {
+            inFlight.removeValue(forKey: lockKey)
+        }
         stateLock.unlock()
         return image
     }
@@ -285,7 +426,9 @@ final class MusicArtworkLoader {
 
     /// 新导入或下载的封面立即生成全部档位；本地文件路径和 coverThumb 都支持。
     func prepareAllVariants(coverThumb: String?, localURL: URL?) async {
-        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else { return }
+        guard let sourceID = catalog.sourceIdentity(coverThumb: coverThumb, localURL: localURL) else {
+            return
+        }
         let buckets = Self.variantPixels
         let directory = variantDirectory(sourceID: sourceID)
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -338,11 +481,12 @@ final class MusicArtworkLoader {
 
     /// 曲库加载后低频回填现有封面：256/384/512 三档即可覆盖列表、网格与专辑。
     /// 1024 留给播放页按需生成，避免启动时一次性解码 231 张大图。
+    /// 回填与 UI `load` 共享 in-flight：同一张封面不会同时解码两次。
     func startBackfill(tracks: [MusicTrack]) {
         var sources: [(String?, URL?, String)] = []
         var seen = Set<String>()
         for track in tracks {
-            guard let base = displayBaseKey(
+            guard let base = catalog.baseKey(
                 coverThumb: track.coverThumb,
                 localURL: track.localArtworkURL
             ) else { continue }
@@ -368,43 +512,74 @@ final class MusicArtworkLoader {
             await self.pruneDiskCacheIfNeeded()
             for source in pending {
                 if Task.isCancelled { break }
-                guard let sourceID = self.sourceIdentity(coverThumb: source.0, localURL: source.1) else {
-                    continue
-                }
+                guard let sourceID = self.catalog.sourceIdentity(
+                    coverThumb: source.0,
+                    localURL: source.1
+                ) else { continue }
                 for bucket in [256, 384, 512] {
                     if Task.isCancelled { break }
                     let url = self.variantURL(sourceID: sourceID, bucket: bucket)
                     if FileManager.default.fileExists(atPath: url.path) { continue }
-                    let image: UIImage? = await withCheckedContinuation { continuation in
-                        self.lowQueue.async {
-                            continuation.resume(
-                                returning: self.decodeSource(
-                                    coverThumb: source.0,
-                                    localURL: source.1,
-                                    maxPixel: bucket
-                                )
-                            )
-                        }
-                    }
-                    if let data = image?.jpegData(compressionQuality: 0.88) {
-                        try? FileManager.default.createDirectory(
-                            at: url.deletingLastPathComponent(),
-                            withIntermediateDirectories: true
-                        )
-                        try? data.write(to: url, options: .atomic)
-                    }
+                    await self.ensureVariant(
+                        coverThumb: source.0,
+                        localURL: source.1,
+                        base: source.2,
+                        bucket: bucket
+                    )
                 }
             }
         }
     }
 
+    /// 回填专用入口：与 UI `load` 使用同一张 in-flight 表（同一个 key 只解码一次），
+    /// 但成功后不往解码图内存缓存里塞图，避免回填把常用网格图挤出去。
+    private func ensureVariant(
+        coverThumb: String?,
+        localURL: URL?,
+        base: String,
+        bucket: Int
+    ) async {
+        let key = cacheKey(base: base, bucket: bucket) as String
+        stateLock.lock()
+        if let existing = inFlight[key] {
+            stateLock.unlock()
+            _ = await existing.task.value
+            return
+        }
+        let token = UUID()
+        let task = Task<UIImage?, Never>(priority: TaskPriority.background) { [weak self] in
+            guard let self else { return nil }
+            return await self.performLoad(
+                coverThumb: coverThumb,
+                localURL: localURL,
+                base: base,
+                bucket: bucket,
+                priority: .low
+            )
+        }
+        inFlight[key] = (token, task)
+        stateLock.unlock()
+        _ = await task.value
+        stateLock.lock()
+        if inFlight[key]?.token == token {
+            inFlight.removeValue(forKey: key)
+        }
+        stateLock.unlock()
+    }
+
     /// 删除本地曲目/换封面时调用（在删除原文件之前调用，才能算出旧 hash）。
     func invalidate(localURL: URL, coverThumb: String? = nil) {
-        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else { return }
-        try? FileManager.default.removeItem(at: variantDirectory(sourceID: sourceID))
-        if let base = displayBaseKey(coverThumb: coverThumb, localURL: localURL) {
+        let base = catalog.baseKey(coverThumb: coverThumb, localURL: localURL)
+        let sourceID = catalog.sourceIdentity(coverThumb: coverThumb, localURL: localURL)
+        catalog.invalidate(url: localURL)
+        if let sourceID {
+            try? FileManager.default.removeItem(at: variantDirectory(sourceID: sourceID))
+        }
+        if let base {
             for bucket in Self.variantPixels {
-                cache.removeObject(forKey: cacheKey(base: base, bucket: bucket))
+                let key = cacheKey(base: base, bucket: bucket)
+                cache(for: bucket).removeObject(forKey: key)
+                dataCache.removeObject(forKey: key)
             }
             backdropCache.removeObject(forKey: backdropKey(base: base))
         }
@@ -412,12 +587,14 @@ final class MusicArtworkLoader {
 
     func invalidate(coverThumb: String?) {
         guard let coverThumb, !coverThumb.isEmpty,
-            let base = displayBaseKey(coverThumb: coverThumb, localURL: nil),
-            let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: nil)
+            let base = catalog.baseKey(coverThumb: coverThumb, localURL: nil),
+            let sourceID = catalog.sourceIdentity(coverThumb: coverThumb, localURL: nil)
         else { return }
         try? FileManager.default.removeItem(at: variantDirectory(sourceID: sourceID))
         for bucket in Self.variantPixels {
-            cache.removeObject(forKey: cacheKey(base: base, bucket: bucket))
+            let key = cacheKey(base: base, bucket: bucket)
+            cache(for: bucket).removeObject(forKey: key)
+            dataCache.removeObject(forKey: key)
         }
         backdropCache.removeObject(forKey: backdropKey(base: base))
     }
@@ -439,7 +616,10 @@ final class MusicArtworkLoader {
                     continuation.resume()
                     return
                 }
-                let keys: [URLResourceKey] = [.isRegularFileKey, .contentAccessDateKey, .contentModificationDateKey, .fileSizeKey]
+                let keys: [URLResourceKey] = [
+                    .isRegularFileKey, .contentAccessDateKey, .contentModificationDateKey,
+                    .fileSizeKey,
+                ]
                 guard let enumerator = manager.enumerator(
                     at: root,
                     includingPropertiesForKeys: keys,
@@ -450,18 +630,16 @@ final class MusicArtworkLoader {
                     return
                 }
                 var files: [(url: URL, date: Date, size: Int64)] = []
-                var directorySizes: [URL: Int64] = [:]
                 var total: Int64 = 0
                 let now = Date()
                 for case let url as URL in enumerator {
                     guard let values = try? url.resourceValues(forKeys: Set(keys)),
                         values.isRegularFile == true
                     else { continue }
-                    let date = values.contentAccessDate ?? values.contentModificationDate ?? now
+                    let date = values.contentModificationDate ?? values.contentAccessDate ?? now
                     let size = Int64(values.fileSize ?? 0)
                     files.append((url, date, size))
                     total += size
-                    directorySizes[url.deletingLastPathComponent(), default: 0] += size
                 }
                 var removed: Set<URL> = []
                 for file in files where now.timeIntervalSince(file.date) > self.diskMaxAge {
@@ -495,6 +673,28 @@ final class MusicArtworkLoader {
         }
     }
 
+    // MARK: - 队列调度
+
+    /// 解码队列并发上限：high=2（.userInitiated）、normal=2（.utility）、low=1（.background）。
+    private func decodeQueue(for priority: MusicArtworkPriority) -> DispatchQueue {
+        switch priority {
+        case .high:
+            stateLock.lock()
+            let index = highQueueCursor
+            highQueueCursor += 1
+            stateLock.unlock()
+            return highQueues[index % highQueues.count]
+        case .normal:
+            stateLock.lock()
+            let index = normalQueueCursor
+            normalQueueCursor += 1
+            stateLock.unlock()
+            return normalQueues[index % normalQueues.count]
+        case .low:
+            return lowQueue
+        }
+    }
+
     // MARK: - 实际解码
 
     private func performLoad(
@@ -504,23 +704,24 @@ final class MusicArtworkLoader {
         bucket: Int,
         priority: MusicArtworkPriority
     ) async -> UIImage? {
-        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else {
+        guard let sourceID = catalog.sourceIdentity(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
         let diskURL = variantURL(sourceID: sourceID, bucket: bucket)
-        let queue = priority == .low ? lowQueue : highQueue
+        let key = cacheKey(base: base, bucket: bucket)
         return await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
+            let queue = decodeQueue(for: priority)
             queue.async { [weak self] in
                 guard let self else {
                     continuation.resume(returning: nil)
                     return
                 }
-                if let diskImage = UIImage(contentsOfFile: diskURL.path) {
-                    // 触摸访问时间，供磁盘 LRU 清理参考。
-                    try? FileManager.default.setAttributes(
-                        [.modificationDate: Date()],
-                        ofItemAtPath: diskURL.path
-                    )
+                // 磁盘变体命中：从编码 Data 内存缓存或磁盘读数据，用 ImageIO 在当前
+                // 后台队列强制解码；不再 `UIImage(contentsOfFile:)` 懒解码，也不再每次
+                // 命中都 setAttributes 写 mtime。
+                if let data = self.cachedVariantData(forKey: key, diskURL: diskURL),
+                    let diskImage = Self.forceDecodedImage(from: data)
+                {
                     continuation.resume(returning: diskImage)
                     return
                 }
@@ -538,10 +739,36 @@ final class MusicArtworkLoader {
                         withIntermediateDirectories: true
                     )
                     try? data.write(to: diskURL, options: .atomic)
+                    self.dataCache.setObject(data as NSData, forKey: key, cost: data.count)
                 }
                 continuation.resume(returning: decoded)
             }
         }
+    }
+
+    private func cachedVariantData(forKey key: NSString, diskURL: URL) -> Data? {
+        if let cached = dataCache.object(forKey: key) {
+            return cached as Data
+        }
+        guard let data = try? Data(contentsOf: diskURL), !data.isEmpty else {
+            return nil
+        }
+        dataCache.setObject(data as NSData, forKey: key, cost: data.count)
+        return data
+    }
+
+    /// 强制解码变体文件（同一变体文件、同样像素），把解码从渲染线程挪到后台队列。
+    private static func forceDecodedImage(from data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
+            return UIImage(data: data)
+        }
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary) else {
+            return UIImage(data: data)
+        }
+        return UIImage(cgImage: cgImage)
     }
 
     private func performLoadBackdrop(
@@ -550,15 +777,13 @@ final class MusicArtworkLoader {
         base: String,
         priority: MusicArtworkPriority
     ) async -> UIImage? {
-        guard let sourceID = sourceIdentity(coverThumb: coverThumb, localURL: localURL) else {
+        guard let sourceID = catalog.sourceIdentity(coverThumb: coverThumb, localURL: localURL) else {
             return nil
         }
         let diskURL = backdropURL(sourceID: sourceID)
-        if let diskImage = UIImage(contentsOfFile: diskURL.path) {
-            try? FileManager.default.setAttributes(
-                [.modificationDate: Date()],
-                ofItemAtPath: diskURL.path
-            )
+        if let data = try? Data(contentsOf: diskURL),
+            let diskImage = Self.forceDecodedImage(from: data)
+        {
             return diskImage
         }
         guard let source = await load(
