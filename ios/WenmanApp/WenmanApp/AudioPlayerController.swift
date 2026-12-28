@@ -75,6 +75,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
     private var sourceTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
+    private var streamPrefetchTask: Task<Void, Never>?
     private var sourceToken = UUID()
     private var currentItem: AVPlayerItem?
     private var statusObservation: NSKeyValueObservation?
@@ -301,6 +302,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         lyricsTask = nil
         artworkTask?.cancel()
         artworkTask = nil
+        streamPrefetchTask?.cancel()
+        streamPrefetchTask = nil
         clearItemObservers()
         current = nil
         queue = []
@@ -360,6 +363,8 @@ final class AudioPlayerController: NSObject, ObservableObject {
         updateNowPlayingInfo(force: true)
 
         sourceTask?.cancel()
+        streamPrefetchTask?.cancel()
+        streamPrefetchTask = nil
         let token = UUID()
         sourceToken = token
         audioStreamGeneration &+= 1
@@ -377,6 +382,7 @@ final class AudioPlayerController: NSObject, ObservableObject {
                 )
                 guard !Task.isCancelled, token == self.sourceToken else { return }
                 self.installPlayerItem(url: url, track: track, token: token)
+                self.scheduleStreamPrefetch()
             } catch {
                 guard token == self.sourceToken else { return }
                 self.isBuffering = false
@@ -939,6 +945,58 @@ final class AudioPlayerController: NSObject, ObservableObject {
                 localURL: item.localArtworkURL,
                 priority: .normal
             )
+        }
+    }
+
+    /// 让引擎在当前流之外提前打开上一首/下一首的本地 HTTP 音频流。
+    /// 引擎侧 `audio_stream_prefetch` 会保留最多 3 个预取流；真正切歌时
+    /// `audio_stream_open` 命中同曲目会直接提升预取流，省掉一次 Telegram
+    /// 取消息 + 建服务的等待，同时不会打断正在播放的当前流。
+    private func scheduleStreamPrefetch() {
+        streamPrefetchTask?.cancel()
+        streamPrefetchTask = nil
+        guard queue.count > 1, queue.indices.contains(queueIndex) else { return }
+        let current = queue[queueIndex]
+        var indices: [Int] = []
+        if queueIndex + 1 < queue.count {
+            indices.append(queueIndex + 1)
+        } else if repeatMode == .all, !queue.isEmpty {
+            indices.append(0)
+        }
+        if queueIndex > 0 {
+            indices.append(queueIndex - 1)
+        } else if repeatMode == .all, queue.count > 1 {
+            indices.append(queue.count - 1)
+        }
+        var seen = Set<String>([current.id])
+        let targets: [MusicTrack] = indices.compactMap { index in
+            guard queue.indices.contains(index) else { return nil }
+            let item = queue[index]
+            guard seen.insert(item.id).inserted else { return nil }
+            guard item.localURL == nil,
+                item.remoteChannelId != nil,
+                item.remoteMessageId != nil
+            else { return nil }
+            return item
+        }
+        guard !targets.isEmpty else { return }
+        streamPrefetchTask = Task.detached(priority: .utility) {
+            for item in targets {
+                guard !Task.isCancelled,
+                    let channelId = item.remoteChannelId,
+                    let messageId = item.remoteMessageId
+                else { continue }
+                let request: [String: Any] = [
+                    "action": "audio_stream_prefetch",
+                    "channel_id": channelId,
+                    "message_id": messageId,
+                    "file_name": item.fileName,
+                ]
+                _ = await TelegramEngineClient.call(
+                    request,
+                    as: OnboardingAudioStreamInfo.self
+                )
+            }
         }
     }
 

@@ -217,7 +217,6 @@ struct MusicSpaceView: View {
                     artworkHeroID: nowPlayingHeroFromLibrary
                         ? MusicHeroID.trackArtwork(nowPlayingHeroTrackID ?? "")
                         : MusicHeroID.nowPlayingArtwork,
-                    artworkHeroIsSource: !nowPlayingHeroFromLibrary,
                     bottomInset: dockHeight
                 ) {
                     closeNowPlaying()

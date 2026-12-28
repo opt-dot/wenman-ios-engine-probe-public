@@ -357,8 +357,17 @@ static AUDIO_HTTP_CACHE_KEY: OnceLock<StdMutex<Option<(i64, i32)>>> = OnceLock::
 static AUDIO_STREAM_GENERATION: AtomicU64 = AtomicU64::new(0);
 static VIDEO_HTTP_ACTIVE_STATS: OnceLock<StdMutex<Option<Arc<VideoHttpStats>>>> = OnceLock::new();
 static VIDEO_HTTP_NETWORK_BYTES: AtomicU64 = AtomicU64::new(0);
+static AUDIO_HTTP_PREFETCH: OnceLock<StdMutex<Vec<AudioPrefetchedStream>>> = OnceLock::new();
 /// 前台正在等漫画页的请求数。远端页预取每取完一页就检查它，有人等就收手。
 static READING_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
+
+struct AudioPrefetchedStream {
+    key: (i64, i32),
+    url: String,
+    size: u64,
+    content_type: String,
+    handle: tokio::task::JoinHandle<()>,
+}
 
 struct ReadingForegroundGuard;
 
@@ -4475,6 +4484,36 @@ fn audio_http_cache_key_slot() -> &'static StdMutex<Option<(i64, i32)>> {
     AUDIO_HTTP_CACHE_KEY.get_or_init(|| StdMutex::new(None))
 }
 
+fn audio_http_prefetch_slot() -> &'static StdMutex<Vec<AudioPrefetchedStream>> {
+    AUDIO_HTTP_PREFETCH.get_or_init(|| StdMutex::new(Vec::new()))
+}
+
+fn stop_audio_prefetch_servers() {
+    let entries = std::mem::take(
+        &mut *audio_http_prefetch_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    for entry in entries {
+        entry.handle.abort();
+    }
+}
+
+/// 预取的流在真正切歌时被提升为当前流；其余预取流已经过时，一并回收。
+fn take_audio_prefetched_stream(channel_id: i64, message_id: i32) -> Option<AudioPrefetchedStream> {
+    let mut guard = audio_http_prefetch_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let index = guard
+        .iter()
+        .position(|entry| entry.key == (channel_id, message_id))?;
+    let entry = guard.remove(index);
+    for other in guard.drain(..) {
+        other.handle.abort();
+    }
+    Some(entry)
+}
+
 fn stop_audio_http_server() {
     let previous = audio_http_handle_slot()
         .lock()
@@ -5019,8 +5058,9 @@ async fn audio_stream_open_inner(
     message_id: i32,
     file_name: Option<String>,
     generation: u64,
+    prefetch_only: bool,
 ) -> Result<Value, String> {
-    if generation > 0 {
+    if !prefetch_only && generation > 0 {
         let latest = AUDIO_STREAM_GENERATION.fetch_max(generation, AtomicOrdering::SeqCst);
         if latest > generation {
             return Err("音频请求已被更新的请求取代。".to_string());
@@ -5028,6 +5068,29 @@ async fn audio_stream_open_inner(
     }
     if !is_authorized(&state).await? {
         return Err("Telegram 尚未登录。".to_string());
+    }
+    if !prefetch_only {
+        if let Some(entry) = take_audio_prefetched_stream(channel_id, message_id) {
+            let previous = audio_http_handle_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .replace(entry.handle);
+            if let Some(previous) = previous {
+                previous.abort();
+            }
+            *audio_http_cache_key_slot()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                Some((channel_id, message_id));
+            return Ok(json!({
+                "url": entry.url,
+                "size": entry.size,
+                "content_type": entry.content_type,
+                "prefetched": true,
+            }));
+        }
+        // 没命中预取：旧的前后曲预取已经过时，回收掉再按需开当前流。
+        stop_audio_prefetch_servers();
     }
     let app = load_app_state(&state.config.data_dir);
     let channel = stored_channel_for_marked_id(&app, channel_id)
@@ -5051,7 +5114,10 @@ async fn audio_stream_open_inner(
         return Err(format!("音频消息 #{message_id} 没有文件大小。"));
     }
     let content_type = audio_content_type_for(&media, file_name.as_deref());
-    if generation > 0 && AUDIO_STREAM_GENERATION.load(AtomicOrdering::SeqCst) > generation {
+    if !prefetch_only
+        && generation > 0
+        && AUDIO_STREAM_GENERATION.load(AtomicOrdering::SeqCst) > generation
+    {
         return Err("音频请求已被更新的请求取代。".to_string());
     }
     let parts = vec![VideoHttpPart {
@@ -5078,6 +5144,37 @@ async fn audio_stream_open_inner(
     });
     let (port, handle) =
         start_video_http_server(Arc::clone(&state), Arc::clone(&source)).await?;
+    let extension = audio_extension_for_content_type(&content_type);
+    let url = format!("http://127.0.0.1:{port}/audio{extension}");
+    if prefetch_only {
+        let mut guard = audio_http_prefetch_slot()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(index) = guard
+            .iter()
+            .position(|entry| entry.key == (channel_id, message_id))
+        {
+            let old = guard.remove(index);
+            old.handle.abort();
+        }
+        guard.push(AudioPrefetchedStream {
+            key: (channel_id, message_id),
+            url: url.clone(),
+            size,
+            content_type: content_type.clone(),
+            handle,
+        });
+        while guard.len() > 3 {
+            let old = guard.remove(0);
+            old.handle.abort();
+        }
+        return Ok(json!({
+            "url": url,
+            "size": size,
+            "content_type": content_type,
+            "prefetched": true,
+        }));
+    }
     let previous = audio_http_handle_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -5088,9 +5185,8 @@ async fn audio_stream_open_inner(
     *audio_http_cache_key_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((channel_id, message_id));
-    let extension = audio_extension_for_content_type(&content_type);
     Ok(json!({
-        "url": format!("http://127.0.0.1:{port}/audio{extension}"),
+        "url": url,
         "size": size,
         "content_type": content_type,
     }))
@@ -5121,11 +5217,38 @@ fn audio_stream_open_sync(request: &Value) -> Result<Value, String> {
         message_id,
         file_name,
         generation,
+        false,
+    ))
+}
+
+fn audio_stream_prefetch_sync(request: &Value) -> Result<Value, String> {
+    let channel_id = request
+        .get("channel_id")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "缺少 channel_id 参数。".to_string())?;
+    let message_id = request
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .and_then(|value| i32::try_from(value).ok())
+        .ok_or_else(|| "缺少 message_id 参数。".to_string())?;
+    let file_name = request
+        .get("file_name")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let state = current_state()?;
+    runtime().block_on(audio_stream_open_inner(
+        state,
+        channel_id,
+        message_id,
+        file_name,
+        0,
+        true,
     ))
 }
 
 fn audio_stream_close_sync() -> Result<Value, String> {
     stop_audio_http_server();
+    stop_audio_prefetch_servers();
     Ok(json!({"closed": true}))
 }
 
@@ -5260,6 +5383,12 @@ fn audio_cache_clear_sync() -> Result<Value, String> {
     let active = *audio_http_cache_key_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let prefetched_keys: Vec<(i64, i32)> = audio_http_prefetch_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|entry| entry.key)
+        .collect();
     let mut freed_bytes = 0u64;
     let mut kept_current = false;
     if let Ok(channels) = std::fs::read_dir(&chunk_root) {
@@ -5293,8 +5422,12 @@ fn audio_cache_clear_sync() -> Result<Value, String> {
                         .parse::<i32>()
                         .ok();
                     if let (Some(channel_id), Some(message_id)) = (channel_id, message_id) {
-                        if active == Some((channel_id, message_id)) {
-                            kept_current = true;
+                        if active == Some((channel_id, message_id))
+                            || prefetched_keys.contains(&(channel_id, message_id))
+                        {
+                            if active == Some((channel_id, message_id)) {
+                                kept_current = true;
+                            }
                             continue;
                         }
                     }
@@ -5691,6 +5824,7 @@ fn handle_action(request: &Value) -> Result<Value, String> {
             to_value(video_remote_close_sync()?)
         }
         "audio_stream_open" => audio_stream_open_sync(request),
+        "audio_stream_prefetch" => audio_stream_prefetch_sync(request),
         "audio_stream_close" => audio_stream_close_sync(),
         "audio_download_track" => audio_download_track_sync(request),
         "audio_cache_clear" => audio_cache_clear_sync(),

@@ -1525,6 +1525,8 @@ struct NovelRemoteReaderView: View {
         NovelReaderMode.vertical.rawValue
     @AppStorage(NovelReaderDefaults.chineseFontKey) private var chineseFontID: String = "system"
     @AppStorage(NovelReaderDefaults.latinFontKey) private var latinFontID: String = "timesNewRoman"
+    @AppStorage(NovelReaderDefaults.pageAnimationKey) private var pageAnimationRaw: String =
+        NovelReaderPageAnimation.pageCurl.rawValue
     @State private var showToolbar = false
     @State private var showChapters = false
     @State private var showSettings = false
@@ -1546,6 +1548,10 @@ struct NovelRemoteReaderView: View {
             latinFontID: latinFontID,
             mode: mode
         )
+    }
+
+    private var pageAnimation: NovelReaderPageAnimation {
+        NovelReaderPageAnimation(rawValue: pageAnimationRaw) ?? .pageCurl
     }
 
     private struct LayoutConfig: Hashable {
@@ -1590,6 +1596,7 @@ struct NovelRemoteReaderView: View {
                     NovelPagedReaderContainer(
                         model: model,
                         pageTextSize: textSize,
+                        pageAnimation: pageAnimation,
                         onToggleToolbar: toggleToolbar
                     )
                 }
@@ -1818,7 +1825,8 @@ struct NovelRemoteReaderView: View {
             lineSpacing: $lineSpacing,
             modeRaw: $modeRaw,
             chineseFontID: $chineseFontID,
-            latinFontID: $latinFontID
+            latinFontID: $latinFontID,
+            pageAnimationRaw: $pageAnimationRaw
         )
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
@@ -1839,6 +1847,7 @@ private struct NovelChapterFrameKey: PreferenceKey {
 /// 避免滚动时每帧改 @State 导致整章正文重新 diff。
 private final class NovelChapterFrameStore {
     var frames: [Int: CGRect] = [:]
+    var lastOrderFirst: Int?
 }
 
 private struct NovelVerticalReaderContent: View {
@@ -1864,6 +1873,9 @@ private struct NovelVerticalReaderContent: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
+                    if let first = model.order.first, first > 0 {
+                        previousChapterStatus(first: first)
+                    }
                     ForEach(model.order, id: \.self) { index in
                         chapterSection(index)
                     }
@@ -1888,6 +1900,9 @@ private struct NovelVerticalReaderContent: View {
                     }
             )
             .onAppear {
+                if frameStore.lastOrderFirst == nil {
+                    frameStore.lastOrderFirst = model.order.first
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
                     consumeScrollRequest(proxy)
                 }
@@ -1897,6 +1912,60 @@ private struct NovelVerticalReaderContent: View {
                     consumeScrollRequest(proxy)
                 }
             }
+            .onChange(of: model.order) { newOrder in
+                handleOrderChange(newOrder, proxy: proxy)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func previousChapterStatus(first: Int) -> some View {
+        let previous = first - 1
+        if let error = model.errors[previous], model.loaded[previous] == nil {
+            VStack(spacing: 10) {
+                Text("上一章加载失败：\(error)")
+                    .font(.caption)
+                    .foregroundStyle(Color.white.opacity(0.8))
+                    .multilineTextAlignment(.center)
+                Button {
+                    Task { _ = await model.retryChapter(previous) }
+                } label: {
+                    Text("重试接续上一章")
+                        .font(.footnote.bold())
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 22)
+                        .frame(height: 38)
+                        .background(WenmanPalette.green.opacity(0.72), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        } else if model.loaded[previous] == nil {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .tint(.white)
+                Text("正在向上接续第 \(model.chapters[previous].no) 章…")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 24)
+        }
+    }
+
+    private func handleOrderChange(_ newOrder: [Int], proxy: ScrollViewProxy) {
+        let oldFirst = frameStore.lastOrderFirst
+        let newFirst = newOrder.first
+        frameStore.lastOrderFirst = newFirst
+        guard let oldFirst, let newFirst,
+            newFirst < oldFirst,
+            newOrder.contains(oldFirst)
+        else { return }
+        // 向上接续时上一章插到了窗口头部，内容整体下移；把刚才正在读的章节
+        // 重新对齐到视口顶部，阅读位置不跳。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            proxy.scrollTo("chapter-\(oldFirst)", anchor: .top)
         }
     }
 
@@ -2095,6 +2164,7 @@ private struct NovelVerticalReaderContent: View {
 private struct NovelPagedReaderContainer: View {
     @ObservedObject var model: NovelReaderViewModel
     let pageTextSize: CGSize
+    let pageAnimation: NovelReaderPageAnimation
     let onToggleToolbar: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -2104,6 +2174,7 @@ private struct NovelPagedReaderContainer: View {
                 pages: model.pageList,
                 currentPageIndex: model.pageIndex,
                 revision: model.paginationRevision,
+                pageAnimation: pageAnimation,
                 pageTextSize: pageTextSize,
                 contentProvider: { index in
                     model.attributedString(for: index)
@@ -2122,6 +2193,7 @@ private struct NovelPagedReaderContainer: View {
                 x: geometry.size.width / 2,
                 y: 82 + pageTextSize.height / 2
             )
+            .id(pageAnimation.rawValue)
         }
     }
 }
@@ -2322,10 +2394,15 @@ struct NovelRemoteReaderSettingsView: View {
     @Binding var modeRaw: String
     @Binding var chineseFontID: String
     @Binding var latinFontID: String
+    @Binding var pageAnimationRaw: String
     @Environment(\.dismiss) private var dismiss
 
     private var mode: NovelReaderMode {
         NovelReaderMode(rawValue: modeRaw) ?? .vertical
+    }
+
+    private var pageAnimation: NovelReaderPageAnimation {
+        NovelReaderPageAnimation(rawValue: pageAnimationRaw) ?? .pageCurl
     }
 
     private var typographyOptions: NovelReaderTypography.Options {
@@ -2405,6 +2482,19 @@ struct NovelRemoteReaderSettingsView: View {
                         }
                     }
 
+                    section("翻页动画") {
+                        Picker("翻页动画", selection: $pageAnimationRaw) {
+                            ForEach(NovelReaderPageAnimation.allCases) { option in
+                                Text(option.title).tag(option.rawValue)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        Text(pageAnimation.note)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     section("数字 / 英文") {
                         ForEach(NovelReaderFontCatalog.availableLatin) { option in
                             Button {
@@ -2482,6 +2572,7 @@ struct NovelRemoteReaderSettingsView: View {
                         lineSpacing = 8
                         chineseFontID = "system"
                         latinFontID = "timesNewRoman"
+                        pageAnimationRaw = NovelReaderPageAnimation.pageCurl.rawValue
                     }
                     .font(.footnote)
                     .foregroundStyle(.secondary)

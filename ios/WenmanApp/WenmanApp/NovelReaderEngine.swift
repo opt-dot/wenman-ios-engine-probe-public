@@ -41,6 +41,39 @@ enum NovelReaderDefaults {
     static let modeKey = "wenman.ios.novel.reader.mode"
     static let chineseFontKey = "wenman.ios.novel.reader.chineseFont"
     static let latinFontKey = "wenman.ios.novel.reader.latinFont"
+    static let pageAnimationKey = "wenman.ios.novel.reader.pageAnimation"
+}
+
+enum NovelReaderPageAnimation: String, CaseIterable, Identifiable {
+    case pageCurl
+    case scroll
+    case auto
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .pageCurl: return "仿真翻页"
+        case .scroll: return "平滑滑动"
+        case .auto: return "跟随系统"
+        }
+    }
+
+    var note: String {
+        switch self {
+        case .pageCurl: return "UIPageViewController 原生 pageCurl 翻页动画"
+        case .scroll: return "UIPageViewController 原生横向滑动"
+        case .auto: return "系统开启“减弱动态效果”时用平滑滑动，否则用仿真翻页"
+        }
+    }
+
+    func transitionStyle(reduceMotion: Bool) -> UIPageViewController.TransitionStyle {
+        switch self {
+        case .pageCurl: return reduceMotion ? .scroll : .pageCurl
+        case .scroll: return .scroll
+        case .auto: return reduceMotion ? .scroll : .pageCurl
+        }
+    }
 }
 
 // MARK: - 字体
@@ -82,7 +115,7 @@ enum NovelReaderFontCatalog {
             id: "chillkai",
             name: "寒蝉正楷体",
             candidates: ["ChillKai", "ChillKai-Regular"],
-            note: "随 App 内置（OFL-1.1）"
+            note: "随 App 内置（GB2312 常用字子集，OFL-1.1）"
         ),
     ]
 
@@ -678,14 +711,23 @@ final class NovelReaderViewModel: ObservableObject {
 
         // 已经加载下一章时继续往后预取一章，保证滚到章尾时正文已经就绪。
         let next = index + 1
-        guard chapters.indices.contains(next) else { return }
-        if loaded[next] != nil {
-            let afterNext = next + 1
-            if chapters.indices.contains(afterNext), loaded[afterNext] == nil {
-                preload(afterNext)
+        if chapters.indices.contains(next) {
+            if loaded[next] != nil {
+                let afterNext = next + 1
+                if chapters.indices.contains(afterNext), loaded[afterNext] == nil {
+                    preload(afterNext)
+                }
+            } else if errors[next] == nil {
+                preload(next)
             }
-        } else if errors[next] == nil {
-            preload(next)
+        }
+
+        // 读到当前窗口第一章的靠上位置时，向上接续上一章；加载成功会由
+        // appendToWindowIfNeeded 插到 order 头部，视图层负责保持滚动锚点。
+        if index == order.first, index > 0, clamped < 0.06,
+            loaded[index - 1] == nil, errors[index - 1] == nil
+        {
+            preload(index - 1)
         }
     }
 
@@ -722,6 +764,9 @@ final class NovelReaderViewModel: ObservableObject {
         _ = previousChapter
         saveProgressDebounced()
         preload(ref.chapterIndex + 1)
+        if ref.pageIndex == 0, ref.chapterIndex > 0 {
+            preload(ref.chapterIndex - 1)
+        }
     }
 
     func stepPage(by delta: Int) {
@@ -998,6 +1043,7 @@ struct NovelPagedReaderView: UIViewControllerRepresentable {
     let pages: [NovelPageRef]
     let currentPageIndex: Int
     let revision: Int
+    let pageAnimation: NovelReaderPageAnimation
     let pageTextSize: CGSize
     let contentProvider: (Int) -> NSAttributedString?
     let onPageChanged: (Int) -> Void
@@ -1010,7 +1056,7 @@ struct NovelPagedReaderView: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> UIPageViewController {
-        let style: UIPageViewController.TransitionStyle = reduceMotion ? .scroll : .pageCurl
+        let style = pageAnimation.transitionStyle(reduceMotion: reduceMotion)
         let controller = UIPageViewController(
             transitionStyle: style,
             navigationOrientation: .horizontal,

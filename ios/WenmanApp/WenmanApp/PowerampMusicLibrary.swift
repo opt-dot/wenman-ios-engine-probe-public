@@ -220,6 +220,7 @@ struct PowerampGridCell: View {
             }
             .aspectRatio(1, contentMode: .fit)
             .contentShape(Rectangle())
+            .opacity(heroArtworkHidden ? 0 : 1)
         }
         .buttonStyle(MusicPressButtonStyle(scale: 0.98, opacity: 0.94))
         .accessibilityIdentifier(identifier ?? "powerampGrid-\(title)")
@@ -237,13 +238,14 @@ struct PowerampGridCell: View {
         .aspectRatio(1, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
 
-        if let heroID, let heroNamespace {
+        if let heroID, let heroNamespace, !heroArtworkHidden {
             base
                 .matchedGeometryEffect(id: heroID, in: heroNamespace)
-                .opacity(heroArtworkHidden ? 0 : 1)
                 .padding(6)
         } else {
-            base.padding(6)
+            base
+                .opacity(heroArtworkHidden ? 0 : 1)
+                .padding(6)
         }
     }
 
@@ -386,12 +388,11 @@ struct PowerampTrackRow: View {
         .frame(width: 48, height: 48)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-        if let heroID, let heroNamespace {
+        if let heroID, let heroNamespace, !heroArtworkHidden {
             base
                 .matchedGeometryEffect(id: heroID, in: heroNamespace)
-                .opacity(heroArtworkHidden ? 0 : 1)
         } else {
-            base
+            base.opacity(heroArtworkHidden ? 0 : 1)
         }
     }
 

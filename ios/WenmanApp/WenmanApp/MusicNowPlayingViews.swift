@@ -174,7 +174,6 @@ struct MusicNowPlayingView: View {
     let progress: AudioPlaybackProgress
     let artworkNamespace: Namespace.ID
     let artworkHeroID: String
-    let artworkHeroIsSource: Bool
     let bottomInset: CGFloat
     let onClose: () -> Void
     @StateObject private var localStore = LocalAudioStore.shared
@@ -188,7 +187,6 @@ struct MusicNowPlayingView: View {
         progress: AudioPlaybackProgress,
         artworkNamespace: Namespace.ID,
         artworkHeroID: String = MusicHeroID.nowPlayingArtwork,
-        artworkHeroIsSource: Bool = true,
         bottomInset: CGFloat,
         onClose: @escaping () -> Void
     ) {
@@ -196,7 +194,6 @@ struct MusicNowPlayingView: View {
         self.progress = progress
         self.artworkNamespace = artworkNamespace
         self.artworkHeroID = artworkHeroID
-        self.artworkHeroIsSource = artworkHeroIsSource
         self.bottomInset = bottomInset
         self.onClose = onClose
     }
@@ -402,8 +399,7 @@ struct MusicNowPlayingView: View {
                 .shadow(color: .black.opacity(0.55), radius: 24, y: 14)
                 .matchedGeometryEffect(
                     id: artworkHeroID,
-                    in: artworkNamespace,
-                    isSource: artworkHeroIsSource
+                    in: artworkNamespace
                 )
                 .contentShape(Rectangle())
                 .onTapGesture {
