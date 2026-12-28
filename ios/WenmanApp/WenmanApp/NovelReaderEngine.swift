@@ -925,6 +925,7 @@ final class NovelReaderViewModel: ObservableObject {
         guard pageSize.width > 20, pageSize.height > 20 else { return }
         let snapshotOrder = order
         let snapshotLoaded = loaded
+        let snapshotChapters = chapters
         let opts = options
         let size = pageSize
         let typographyOptions = NovelReaderTypography.options(
@@ -947,9 +948,12 @@ final class NovelReaderViewModel: ObservableObject {
             var ranges: [Int: [NSRange]] = [:]
             var lengths: [Int: Int] = [:]
             for index in snapshotOrder {
-                guard let chapter = snapshotLoaded[index] else { continue }
-                let contentHash = chapter.hash.trimmingCharacters(in: .whitespacesAndNewlines)
-                let sessionKey = "\(chapter.id)|\(contentHash.isEmpty ? "session" : contentHash)"
+                guard let chapter = snapshotLoaded[index],
+                    snapshotChapters.indices.contains(index)
+                else { continue }
+                let chapterRef = snapshotChapters[index]
+                let contentHash = chapterRef.hash.trimmingCharacters(in: .whitespacesAndNewlines)
+                let sessionKey = "\(chapterRef.id)|\(contentHash.isEmpty ? "session" : contentHash)"
                 let memoKey = NovelPaginationMemo.key(
                     chapterKey: sessionKey,
                     options: typographyOptions,
