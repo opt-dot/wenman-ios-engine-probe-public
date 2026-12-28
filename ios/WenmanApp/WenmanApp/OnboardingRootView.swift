@@ -909,13 +909,32 @@ struct AudioAlbumDetailView: View {
     }
 
     private func loadDetail() async {
+        let albumId = album.albumId
+        // SWR：先用内存/磁盘缓存立即显示（条目里带 audio revision），再校验 revision。
+        if let cached = MusicAlbumDetailCache.shared.entry(albumId: albumId) {
+            detail = cached.detail
+            errorText = nil
+        }
+        let live = await V5RevisionStore.shared.validateAudioRevision()
+        let revision = live ?? V5RevisionStore.shared.audio
+        if let cached = MusicAlbumDetailCache.shared.entry(albumId: albumId),
+            live != nil,
+            cached.revision == revision
+        {
+            return
+        }
+        if live == nil, detail != nil {
+            return
+        }
         let result = await TelegramEngineClient.call(
-            ["action": "v5_audio_album", "album_id": album.albumId],
+            ["action": "v5_audio_album", "album_id": albumId],
             as: OnboardingAudioAlbumDetail.self
         )
         switch result {
         case .success(let value):
             detail = value
+            errorText = nil
+            MusicAlbumDetailCache.shared.store(value, albumId: albumId, revision: revision)
         case .failure(let error):
             errorText = error.message
         }
