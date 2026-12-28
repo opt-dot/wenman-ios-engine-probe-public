@@ -405,7 +405,6 @@ struct MusicNowPlayingView: View {
                 .onTapGesture {
                     onClose()
                 }
-                .animation(reduceMotion ? nil : MusicMotion.standard, value: player.current?.id)
 
             artworkActionButtons(track)
                 .padding(.trailing, 12)
