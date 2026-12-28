@@ -537,7 +537,7 @@ enum V5PerfCounters {
     }
 
     static func snapshotLine() -> String {
-        queue.sync {
+        queue.sync { () -> String in
             lock.lock()
             defer { lock.unlock() }
             return counters.keys.sorted().map { "\($0)=\(counters[$0] ?? 0)" }.joined(separator: " ")
