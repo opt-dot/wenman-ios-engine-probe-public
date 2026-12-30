@@ -564,12 +564,43 @@ fn merge_initial_track(main: &TrackEntity, engine: &TrackEntity) -> TrackEntity 
     if track.song_key.as_deref().map(str::trim).unwrap_or("").is_empty() {
         track.song_key = main.track.song_key.clone();
     }
+    // 同一个 album_uid 下，track 实体里冗余的专辑展示字段以本地作品为准（本地不是
+    // 占位名时）。否则作品被刮削改名后，旧 track 实体永远带着「未知专辑」：两边
+    // hash 对不齐 → 无基线 → 每轮都把远端旧 track 写回本地并反复刷新 updated_at，
+    // 本地新改的歌词也会被清掉。专辑改名后要让 track 侧发布一次新字段。
+    let (content_kind, album_title, album_artist) = if main.album_uid == engine.album_uid {
+        let main_title = main.album_title.trim();
+        let engine_title = engine.album_title.trim();
+        let main_placeholder = main_title.is_empty() || main_title == "未知专辑";
+        let engine_placeholder = engine_title.is_empty() || engine_title == "未知专辑";
+        if !main_placeholder || engine_placeholder {
+            (
+                main.content_kind.clone(),
+                main.album_title.clone(),
+                main.album_artist
+                    .clone()
+                    .or_else(|| engine.album_artist.clone()),
+            )
+        } else {
+            (
+                engine.content_kind.clone(),
+                engine.album_title.clone(),
+                engine.album_artist.clone(),
+            )
+        }
+    } else {
+        (
+            engine.content_kind.clone(),
+            engine.album_title.clone(),
+            engine.album_artist.clone(),
+        )
+    };
     make_track_entity(
         &engine.key,
         &engine.album_uid,
-        &engine.content_kind,
-        &engine.album_title,
-        engine.album_artist.as_deref(),
+        &content_kind,
+        &album_title,
+        album_artist.as_deref(),
         track,
     )
 }
