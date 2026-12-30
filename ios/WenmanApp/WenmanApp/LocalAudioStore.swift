@@ -313,7 +313,19 @@ final class LocalAudioStore: ObservableObject {
             return false
         }
         var artworkRelativePath: String?
-        if let coverThumb = track.coverThumb,
+        // v5.1 专辑封面是本地原图（cover_path → localArtworkURL），DTO 不带 coverThumb；
+        // 先拷本地原图，旧 cover_thumb 只在没有原图时兜底。
+        if let artworkURL = track.localArtworkURL,
+            let data = try? Data(contentsOf: artworkURL), !data.isEmpty,
+            UIImage(data: data) != nil
+        {
+            let rel = "Artwork/\(idPart).img"
+            if (try? data.write(to: rootURL.appendingPathComponent(rel), options: .atomic)) != nil
+            {
+                artworkRelativePath = rel
+            }
+        }
+        if artworkRelativePath == nil, let coverThumb = track.coverThumb,
             let comma = coverThumb.firstIndex(of: ",")
         {
             let base64 = String(coverThumb[coverThumb.index(after: comma)...])

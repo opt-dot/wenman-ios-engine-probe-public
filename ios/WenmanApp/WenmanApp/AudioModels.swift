@@ -40,6 +40,8 @@ struct MusicTrack: Identifiable, Equatable, Codable {
     let localArtworkURL: URL?
     let localLyricsURL: URL?
     let v5TrackUid: String?
+    /// 下载副本对应的远端曲目 id（`sourceTrackId != nil` 表示这是下载副本，不是新导入的本地歌）。
+    let sourceTrackId: String?
 
     var isLocal: Bool { localURL != nil }
 
@@ -117,7 +119,8 @@ extension MusicTrack {
                 albumCoverPath ?? albumDetail?.coverPath ?? track.coverPath
             ),
             localLyricsURL: nil,
-            v5TrackUid: nil
+            v5TrackUid: nil,
+            sourceTrackId: nil
         )
     }
 
@@ -165,7 +168,8 @@ extension MusicTrack {
             folder: record.folder,
             localArtworkURL: artworkURL,
             localLyricsURL: lyricsURL,
-            v5TrackUid: record.v5TrackUid
+            v5TrackUid: record.v5TrackUid,
+            sourceTrackId: record.sourceTrackId
         )
     }
 }

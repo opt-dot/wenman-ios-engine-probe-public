@@ -35,7 +35,10 @@ struct MusicLibrarySnapshot {
                 albumCoverPath: album?.coverPath
             )
         }
-        let allTracks = remoteTracks + localTracks.filter { $0.v5TrackUid == nil }
+        // 下载副本（sourceTrackId != nil）不是新的 v5 实体，已由 remoteTracks 代表，
+        // 不再并进「所有歌曲」，否则同一首歌会出现「有封面 + 无封面」两份。
+        let allTracks =
+            remoteTracks + localTracks.filter { $0.v5TrackUid == nil && $0.sourceTrackId == nil }
         let displayTracks = MusicVersioning.collapse(allTracks)
         var seen = Set<String>()
         let playbackResolutionTracks = (remoteTracks + localTracks).filter {

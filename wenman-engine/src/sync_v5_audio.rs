@@ -1961,6 +1961,56 @@ fn apply_remote_track(
     Ok(outcome)
 }
 
+/// 跨专辑精确重复：同 `song_key`、同大小、同非空内容哈希即视为同一首。
+/// 不同大小/哈希是正常版本，不在这里拦。
+fn find_exact_duplicate_by_song_key(
+    conn: &Connection,
+    entity_key: &str,
+    track: &SyncAudioTrack,
+) -> Result<Option<String>, String> {
+    let Some(hash) = track
+        .content_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    let song_key = track
+        .song_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            wenman_core::audio_validation::song_key(
+                track.title.as_deref(),
+                track.artist.as_deref(),
+                &track.file_name,
+            )
+        });
+    if song_key.is_empty() {
+        return Ok(None);
+    }
+    let existing: Option<Option<String>> = conn
+        .query_row(
+            "SELECT uid FROM audio_assets
+             WHERE deleted_at IS NULL
+               AND (duplicate_of IS NULL OR duplicate_of = 0)
+               AND song_key = ?1
+               AND file_size = ?2
+               AND lower(TRIM(IFNULL(content_hash, ''))) = lower(?3)
+               AND IFNULL(uid, '') <> ?4
+             ORDER BY id
+             LIMIT 1",
+            params![song_key, track.file_size, hash, entity_key],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()
+        .map_err(|error| format!("检查跨专辑重复音频失败：{error}"))?;
+    Ok(existing.flatten())
+}
+
 fn apply_remote_track_inner(
     conn: &Connection,
     entity: &TrackEntity,
@@ -2097,6 +2147,17 @@ fn apply_remote_track_inner(
         )
         .map_err(|error| format!("更新主库音频失败：{error}"))?;
         return Ok(TrackApplyOutcome::Applied);
+    }
+
+    // 旧逻辑只在同一 work 内按 file_name+size+hash 判重；同一首歌落在不同
+    // 「未知专辑」work 时会各建一行（12-30 那 5 条重复就是）。这里跨专辑再查一次，
+    // 只认 song_key+size+非空 hash 完全相同的精确重复，正常版本不受影响。
+    if let Some(existing_uid) = find_exact_duplicate_by_song_key(conn, &entity.key, track)? {
+        eprintln!(
+            "wenman: v5 音频桥：曲目 {} 与本地 {} 精确重复（跨专辑），提交删除墓碑",
+            entity.key, existing_uid
+        );
+        return Ok(TrackApplyOutcome::Duplicate);
     }
 
     let work_id = match work_for_track(

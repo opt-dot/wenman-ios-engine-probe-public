@@ -702,8 +702,19 @@ final class AudioPlayerController: NSObject, ObservableObject {
             }
             return
         }
-        guard let albumId = track.albumId, let trackIndex = track.trackIndex else { return }
-        let trackId = track.uid ?? track.id
+        // 下载副本（本地记录）没有 albumId/trackIndex，但 sourceTrackId 仍指向远端曲目；
+        // 用 v5TrackUid / uid / sourceTrackId 任意一个都能按 track_id 取歌词。
+        let fallbackId = [track.v5TrackUid, track.uid, track.sourceTrackId]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        let trackId: String
+        if let fallbackId {
+            trackId = fallbackId
+        } else if track.albumId != nil, track.trackIndex != nil {
+            trackId = track.id
+        } else {
+            return
+        }
         // 歌词缓存 key = trackId + 当前 audio revision；同歌重复播放/切回立即显示。
         let revision = V5RevisionStore.shared.audio
         if let cached = MusicLyricsCache.shared.cached(trackId: trackId, revision: revision) {
@@ -713,13 +724,14 @@ final class AudioPlayerController: NSObject, ObservableObject {
         }
         V5PerfCounters.bump("lyrics_engine_fetch")
         lyricsTask = Task { @MainActor [weak self] in
+            var request: [String: Any] = [
+                "action": "v5_audio_lyrics",
+                "track_id": trackId,
+            ]
+            if let albumId = track.albumId { request["album_id"] = albumId }
+            if let trackIndex = track.trackIndex { request["track_index"] = trackIndex }
             let result = await TelegramEngineClient.call(
-                [
-                    "action": "v5_audio_lyrics",
-                    "track_id": trackId,
-                    "album_id": albumId,
-                    "track_index": trackIndex,
-                ],
+                request,
                 as: OnboardingAudioLyrics.self
             )
             guard !Task.isCancelled, let self, self.current?.id == track.id else { return }
