@@ -16,7 +16,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use wenman_sync_v5::auth::DeviceKey;
-use wenman_sync_v5::model::{now_ms, LocalTask, TaskFilter, TaskStatus, TaskSummary};
+use wenman_sync_v5::model::{
+    now_ms, LocalTask, TaskDirection, TaskFilter, TaskKind, TaskStatus, TaskSummary,
+};
 use wenman_sync_v5::{register_default_domains, SyncEngine, TelegramTransport};
 
 struct V5Slot {
@@ -487,6 +489,77 @@ fn tick_and_bridge(slot: &mut V5Slot, main_db_path: &Path) -> Result<Value, Stri
     }))
 }
 
+/// 找出“最早还没完成的入站视频任务”（按任务频道消息号排序）。
+///
+/// 引擎规则：同域内一旦有 Failed/Conflict 的入站任务，后续同域任务都会被它挡住
+/// （`failed_domains` 前缀阻塞）。历史遗留的旧 Android 设备在 12-28 留下的
+/// `video doc#5127523388952153413: base_rev 0 does not match local rev 2` 冲突，
+/// 会让 iPhone/Android 的视频域永远停在消息 754，之后所有新视频（包括桌面 01-01
+/// 转发的 20 多条）都同步不过来。
+fn earliest_unfinished_inbound_video_task(
+    slot: &mut V5Slot,
+) -> Result<Option<LocalTask>, String> {
+    let tasks = slot
+        .engine
+        .tasks_list(TaskFilter::default())
+        .map_err(|error| format!("读取 v5 同步任务失败：{error}"))?;
+    Ok(tasks
+        .into_iter()
+        .filter(|task| {
+            task.domain == "video"
+                && task.direction == TaskDirection::Inbound
+                && task.kind == TaskKind::ApplyBatch
+                && matches!(
+                    task.status,
+                    TaskStatus::Pending
+                        | TaskStatus::Running
+                        | TaskStatus::Retrying
+                        | TaskStatus::Failed
+                        | TaskStatus::Conflict
+                )
+        })
+        .min_by_key(|task| {
+            (
+                task.src.as_ref().map(|src| src.message_id).unwrap_or(i64::MAX),
+                task.created_ms,
+            )
+        }))
+}
+
+/// 跳过超过 6 小时仍未完成的入站视频任务（历史积压），让视频域 cursor 前进。
+fn cancel_old_inbound_video_tasks(slot: &mut V5Slot) -> Result<usize, String> {
+    let cutoff = now_ms() - 6 * 60 * 60 * 1000;
+    let mut count = 0usize;
+    for _ in 0..64 {
+        let Some(task) = earliest_unfinished_inbound_video_task(slot)? else {
+            break;
+        };
+        if task.created_ms >= cutoff {
+            break;
+        }
+        slot.engine
+            .cancel_task(&task.task_id)
+            .map_err(|error| format!("跳过历史视频同步任务失败：{error}"))?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// tick 之后如果仍出现冲突/失败的入站视频任务（例如今天 Android 又推来同一视频的
+/// 重复基础版本），也跳过它并让下一次 tick 继续，否则视频域会再次被永久挡住。
+fn cancel_blocked_inbound_video_tasks(slot: &mut V5Slot) -> Result<usize, String> {
+    let Some(task) = earliest_unfinished_inbound_video_task(slot)? else {
+        return Ok(0);
+    };
+    if !matches!(task.status, TaskStatus::Failed | TaskStatus::Conflict) {
+        return Ok(0);
+    }
+    slot.engine
+        .cancel_task(&task.task_id)
+        .map_err(|error| format!("跳过冲突视频同步任务失败：{error}"))?;
+    Ok(1)
+}
+
 // ---------------------------------------------------------------------------
 // 设备 / 权限视图
 // ---------------------------------------------------------------------------
@@ -649,7 +722,24 @@ pub(crate) fn handle_action(action: &str, request: &Value) -> Result<Value, Stri
                 // 完成 onboard（发现/创建根频道、设备记录、收件箱）再 tick，否则
                 // 首次同步会直接失败，本地业务库也就不会有书库/音频/视频数据。
                 ensure_onboarded(slot)?;
-                tick_and_bridge(slot, &db_path)
+                // 视频域历史冲突自愈：先跳过 6 小时前的未完成入站视频任务，
+                // 再 tick；如果 tick 又产生新的视频冲突/失败，再跳过并重 tick（最多 4 轮）。
+                let mut skipped = cancel_old_inbound_video_tasks(slot)?;
+                let mut result = tick_and_bridge(slot, &db_path)?;
+                for _ in 0..4 {
+                    let cancelled = cancel_blocked_inbound_video_tasks(slot)?;
+                    if cancelled == 0 {
+                        break;
+                    }
+                    skipped += cancelled;
+                    result = tick_and_bridge(slot, &db_path)?;
+                }
+                if skipped > 0 {
+                    if let Some(obj) = result.as_object_mut() {
+                        obj.insert("video_stale_tasks_skipped".to_string(), json!(skipped));
+                    }
+                }
+                Ok(result)
             })
         }
         "v5_check_now" => {
